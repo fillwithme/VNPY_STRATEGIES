@@ -185,6 +185,22 @@ def _hk_calendar():
     return hk_calendar
 
 
+def _advance_trading_days(moment: datetime, days: int) -> datetime:
+    """按港股交易日历推进 N 个交易日；日历不可用时回退为工作日。"""
+    calendar = _hk_calendar()
+    cursor: date = moment.date()
+    left: int = max(1, int(days))
+    while left > 0:
+        cursor += timedelta(days=1)
+        if calendar is not None:
+            if not calendar.is_trading_day(cursor):
+                continue
+        elif cursor.weekday() >= 5:
+            continue
+        left -= 1
+    return datetime.combine(cursor, moment.time(), tzinfo=moment.tzinfo)
+
+
 class PerSymbolPortfolioBarGenerator(PortfolioBarGenerator):
     """按标的独立收分钟 bar
 
@@ -389,6 +405,15 @@ class TurtleUsHkStrategy(StrategyTemplate):
     dd_level1_scale: float = 0.5         # 一级回撤触发后，新开仓缩放系数
     dd_level2: float = 0.0               # 二级回撤阈值；0=不启用
     dd_level2_pause_days: int = 10       # 二级回撤触发后，暂停开新仓的交易日数
+    dd_level2_max_pauses: int = 3        # 续停次数上限（0=不限制）；防止净值口径异常时永久锁死
+    # 账户级硬止损：回撤达阈值后清仓并停止新开仓；0=不启用
+    dd_hard_stop: float = 0.0
+    # 组合层强市反转闸门：广度在 N 日内由强转弱且组合回撤超阈值，只限制新开仓
+    use_reversal_gate: bool = False
+    reversal_breadth_days: int = 3
+    reversal_giveback_pct: float = 0.05
+    reversal_scale: float = 0.25
+    reversal_pause_days: int = 10
     # P1-1 波动率目标化
     vol_target: float = 0.0              # 目标年化波动率（0.15=15%）；0=不启用
     vol_lookback: int = 20               # 已实现波动率回看交易日数
@@ -557,11 +582,22 @@ class TurtleUsHkStrategy(StrategyTemplate):
     fail_breakout_offset_n: float = 0.0
     time_stop_days: int = 0
     time_stop_min_mfe_n: float = 1.0
+    use_weather_exit: bool = False
+    strong_weather_graduation_n: float = 3.0
+    # 兼容旧配置；弱市不启用 MFE 毕业，达到 2N 后仅撤销保本止损
+    weak_weather_graduation_n: float = 0.0
     # 开盘跳空穿越止损：off 不干预；log 只在离场记录里标注；
     # delay 延后 gap_exit_delay_minutes 分钟再离场，期间跌破「止损 − panic_n×N」仍立即离场。
     gap_exit_mode: str = "off"
     gap_exit_delay_minutes: int = 30
     gap_exit_panic_n: float = 1.5
+    # 分级 MFE 回吐止损：仅强市毕业后生效，默认关闭
+    giveback_enable: bool = False
+    giveback_arm_mfe_n: float = 2.0
+    giveback_tier1_mfe_max_n: float = 6.0
+    giveback_tier1_n: float = 2.5
+    giveback_tier2_n: float = 4.0
+    giveback_reentry_cooldown_days: int = 0
 
     # 名称列表
     parameters = [
@@ -596,6 +632,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "dd_level1_scale",
         "dd_level2",
         "dd_level2_pause_days",
+        "dd_level2_max_pauses",
+        "dd_hard_stop",
+        "use_reversal_gate",
+        "reversal_breadth_days",
+        "reversal_giveback_pct",
+        "reversal_scale",
+        "reversal_pause_days",
         "vol_target",
         "vol_lookback",
         "vol_scale_min",
@@ -709,9 +752,18 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "fail_breakout_offset_n",
         "time_stop_days",
         "time_stop_min_mfe_n",
+        "use_weather_exit",
+        "strong_weather_graduation_n",
+        "weak_weather_graduation_n",
         "gap_exit_mode",
         "gap_exit_delay_minutes",
         "gap_exit_panic_n",
+        "giveback_enable",
+        "giveback_arm_mfe_n",
+        "giveback_tier1_mfe_max_n",
+        "giveback_tier1_n",
+        "giveback_tier2_n",
+        "giveback_reentry_cooldown_days",
     ]
 
     # 不只是显示：variables 会进入引擎的 portfolio_strategy_data.json。
@@ -721,6 +773,11 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "peak_equity",
         "current_drawdown",
         "pause_until",
+        "_dd2_wait_recovery",
+        "_dd2_pause_count",
+        "_hard_stopped",
+        "_reversal_gate_until",
+        "_reversal_wait_recovery",
         "new_open_scale",
         "order_ledger",
         "account_balance",
@@ -793,6 +850,12 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 gap_exit_mode=self.gap_exit_mode,
                 gap_exit_delay_minutes=self.gap_exit_delay_minutes,
                 gap_exit_panic_n=self.gap_exit_panic_n,
+                giveback_enable=self.giveback_enable,
+                giveback_arm_mfe_n=self.giveback_arm_mfe_n,
+                giveback_tier1_mfe_max_n=self.giveback_tier1_mfe_max_n,
+                giveback_tier1_n=self.giveback_tier1_n,
+                giveback_tier2_n=self.giveback_tier2_n,
+                giveback_reentry_cooldown_days=self.giveback_reentry_cooldown_days,
             )
 
             self.signals[vt_symbol] = TurtleSignal(
@@ -837,6 +900,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
         # 策略基准净值：首次拿到账户数据时记录，之后持久化。
         # 用于算「策略自启动以来的盈亏」，与账户历史盈亏区分开。
         self._baseline_equity: float = 0.0
+
+        # 当日已实现盈亏（估算）：平仓成交按加权成本反推，用于把今日净值变动
+        # 拆成「交易已实现」与「现金利息/费用等非交易项目」两部分。
+        self._today_realized_pnl: float = 0.0
 
         # 净值锚点：只有确认持仓与券商一致后才初始化峰值/基准，
         # 避免用错误持仓算出的虚高净值污染回撤与策略盈亏。
@@ -885,6 +952,12 @@ class TurtleUsHkStrategy(StrategyTemplate):
         self._tick_count: int = 0                       # 本次运行累计 tick 数（排查行情链路）
         self.prev_prices: Dict[str, float] = {}         # 上一根bar收盘价（用于市值递推）
         self.pause_until: datetime | None = None        # 二级熔断暂停开仓截止时间
+        self._dd2_wait_recovery: bool = False           # 暂停结束后，回撤明显回落前不再重复熔断
+        self._dd2_pause_count: int = 0                   # 二级熔断续停次数（用于上限兜底）
+        self._hard_stopped: bool = False                 # 账户级硬止损已触发：清仓并停止新开仓
+        self._breadth_history: deque = deque(maxlen=30)  # (date, breadth)，强转弱反转检测
+        self._reversal_gate_until: datetime | None = None
+        self._reversal_wait_recovery: bool = False
         self.daily_closes: Dict[str, deque] = {}        # vt_symbol -> 日收盘价序列（波动率计算）
         self.realized_vol: float = 0.0                  # 组合已实现年化波动率
         self.new_open_scale: float = 1.0                # 本期新开仓综合缩放系数
@@ -893,6 +966,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         self.allowed_symbols: set = set(vt_symbols)     # 允许新开仓的标的集合（多空并集）
         self.market_breadth: float = 1.0                # 市场广度（均线上方标的占比）
         self.max_positions: int = 0                     # 当前允许的同时持仓数上限
+        self.weather_exit_by_symbol: Dict[str, str] = {}  # 入场时天气对应的离场规则
 
         # P1-10 多空分离状态
         self.allowed_long: set = set(vt_symbols)        # 允许开多的标的
@@ -954,6 +1028,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
 
         # 实盘可观测性状态
         self._last_heartbeat_key: str = ""              # 上次心跳的分钟键（限频，避免每根 bar 写文件）
+        self._last_tick_price_write: datetime | None = None  # tick 价格快照写入时间（限频）
         self._alert_sent_dd: bool = False               # 回撤告警是否已发送（避免刷屏）
         self._heartbeat_write_errors: int = 0           # 心跳写盘失败累计（阶段 3：失败可见）
 
@@ -1308,6 +1383,11 @@ class TurtleUsHkStrategy(StrategyTemplate):
         只写诊断（日志 + CSV），不改变任何交易行为。同一标的同一天只记第一条，
         因此看到的是当天最先生效的原因。
         """
+        self._record_risk_veto(
+            vt_symbol, reason,
+            desired=int(desired), target=int(target), price=float(price),
+            account_balance=float(getattr(self, "account_balance", 0.0) or 0.0),
+        )
         try:
             key = f"{day.isoformat()}|{vt_symbol}"
             seen = self._state_set("_blocked_probe_seen")
@@ -1316,6 +1396,16 @@ class TurtleUsHkStrategy(StrategyTemplate):
             seen.add(key)
         except Exception:
             key = ""
+
+        # 当日被拦次数：心跳 today_events 直接读取，避免面板扫描整份 CSV
+        day_key = day.isoformat()
+        blocked_today = self._state_dict("_blocked_today")
+        blocked_today[day_key] = int(blocked_today.get(day_key, 0) or 0) + 1
+        last_at = self._state_dict("_today_last_event_at")
+        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        if stamp > str(last_at.get(day_key) or ""):
+            last_at[day_key] = stamp
+
         lot: int = int(self.lot_sizes.get(vt_symbol, 1)) or 1
         signal = getattr(self, "signals", {}).get(vt_symbol)
         level: int = int(getattr(getattr(signal, "machine", None), "target", 0) or 0)
@@ -1331,13 +1421,23 @@ class TurtleUsHkStrategy(StrategyTemplate):
             base.mkdir(parents=True, exist_ok=True)
             path = base / "signal_blocked.csv"
             new: bool = not path.exists()
+            header = ["date", "vt_symbol", "desired", "target", "pos", "price",
+                      "lot", "lot_value", "reason", "level"]
+            row = [day.isoformat(), vt_symbol, desired, target, pos,
+                   f"{price:.4f}", lot, f"{price * lot:.0f}", reason, level]
             with path.open("a", encoding="utf-8-sig", newline="") as stream:
                 writer = csv.writer(stream)
                 if new:
-                    writer.writerow(["date", "vt_symbol", "desired", "target", "pos", "price",
-                                     "lot", "lot_value", "reason", "level"])
-                writer.writerow([day.isoformat(), vt_symbol, desired, target, pos,
-                                 f"{price:.4f}", lot, f"{price * lot:.0f}", reason, level])
+                    writer.writerow(header)
+                writer.writerow(row)
+            # 按交易日分片：面板只读当日分片，不再扫描整份主 CSV
+            shard = base / f"signal_blocked_{day.strftime('%Y%m%d')}.csv"
+            new_shard: bool = not shard.exists()
+            with shard.open("a", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.writer(stream)
+                if new_shard:
+                    writer.writerow(header)
+                writer.writerow(row)
         except OSError as exc:
             self._log_throttled("blocked_csv", f"[诊断] 写 signal_blocked.csv 失败: {exc}", 3600)
         self._log_throttled(
@@ -2043,6 +2143,222 @@ class TurtleUsHkStrategy(StrategyTemplate):
             return self.account_balance
         return self.equity
 
+    def _record_risk_veto(self, vt_symbol: str, reason: str, **details: Any) -> None:
+        """记录最近一次风控否决，供心跳/状态文件与信号距离面板读取。"""
+        vetoes: dict = self._state_dict("_last_risk_veto")
+        vetoes[vt_symbol] = {
+            "reason": str(reason),
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+            **{key: value for key, value in details.items() if value is not None},
+        }
+
+    # 通过全部过滤器但被资金/门禁削减的 veto 不算「没达标」
+    _QUALIFIED_VETOES: frozenset = frozenset({
+        "hold_guard", "close_only", "risk_budget", "fixed_budget",
+        "dd_level2", "open_scale", "symbol_weight", "addon_cap",
+        "short_addon_cap", "cash", "exposure", "account_guard",
+        "data_stale", "unit_zero", "lot_rounding", "",
+    })
+
+    def _record_qualified_signals(self, plans: List[dict], bars: Dict[str, BarData]) -> None:
+        """记录通过全部过滤器、达到买卖标准的信号（分层：qualified/executable/ordered）。
+
+        veto 链末端若为空，说明 CCI/趋势/ADX/ER/RS/PIT 等过滤器全部通过；
+        资金、预算、权重类 veto 只削减下单量，不改变「达标」这一事实。
+        按 (交易日, 标的, 方向, 级别) 去重并限频写盘，避免每根 bar 刷屏。
+        """
+        if not (getattr(self, "live_mode", False)
+                and getattr(self, "trading", False) and plans):
+            return
+        from pathlib import Path
+        import json
+
+        base = Path(self.fills_dir) if self.fills_dir else Path.cwd() / "state"
+        # 统一写到 output/live：与 signal_blocked/订单日志同一层级
+        out_dir = base.parent if base.name == "paper" else base
+        day: date = self._today()
+        path = out_dir / f"signals_qualified_{day:%Y%m%d}.jsonl"
+        seen = self._state_set("_qualified_seen")
+
+        rows: list[dict] = []
+        for plan in plans:
+            vt_symbol = str(plan.get("vt_symbol") or "")
+            diff = int(plan.get("diff", 0) or 0)
+            veto = str(plan.get("veto") or "")
+            is_open = bool(plan.get("is_open"))
+            if not diff or not is_open or veto not in self._QUALIFIED_VETOES:
+                continue
+            side = "BUY" if diff > 0 else "SELL"
+            level = int(abs(int(plan.get("target", 0) or 0)))
+            key = f"{day}|{vt_symbol}|{side}|{level}"
+            if key in seen:
+                continue
+            seen.add(key)
+            machine = getattr(
+                (self.signals.get(vt_symbol) if hasattr(self, "signals") else None),
+                "machine", None,
+            )
+            rows.append({
+                "schema_version": 1,
+                "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "trade_date": day.isoformat(),
+                "vt_symbol": vt_symbol,
+                "side": side,
+                "stage": "qualified",
+                "price": float(plan.get("price") or 0.0),
+                "diff": diff,
+                "target_level": level,
+                "entry_up": float(getattr(machine, "entry_up", 0.0) or 0.0),
+                "n": float(getattr(machine, "n", 0.0) or 0.0),
+                "cci": float(getattr(machine, "cci", 0.0) or 0.0),
+                "er": float(self.er_values.get(vt_symbol, 0.0) or 0.0),
+                "breadth": float(getattr(self, "market_breadth", 0.0) or 0.0),
+                "allowed_long": bool(
+                    vt_symbol in (getattr(self, "allowed_long", set()) or set())
+                ),
+                "max_positions": int(getattr(self, "max_positions", 0) or 0),
+                "reason": "通过全部过滤器",
+            })
+        if not rows:
+            return
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            self._log_throttled(
+                "qualified_write", f"[诊断] 合格信号写入失败: {exc}", 3600
+            )
+
+    def _build_today_events_summary(self) -> dict:
+        """按 HK 交易日聚合当日委托/成交/被拦/离场（面板今日事件共用口径）。"""
+        today: str = self._today().isoformat()
+        counters: dict = self._state_dict("_blocked_today")
+        last_at: dict = self._state_dict("_today_last_event_at")
+        orders: int = 0
+        buys: int = 0
+        sells: int = 0
+        last_time: str = str(last_at.get(today) or "")
+        for intent in (getattr(self, "order_ledger", {}) or {}).values():
+            if not isinstance(intent, dict):
+                continue
+            stamp = str(intent.get("created_at") or "")
+            if not stamp.startswith(today):
+                continue
+            orders += 1
+            side = str(intent.get("side") or "")
+            if side == "BUY":
+                buys += 1
+            elif side == "SELL":
+                sells += 1
+            if stamp > last_time:
+                last_time = stamp
+        fills: int = 0
+        for record in (getattr(self, "fill_records", []) or []):
+            if not isinstance(record, dict):
+                continue
+            stamp = str(record.get("datetime") or "")
+            if not stamp.startswith(today):
+                continue
+            fills += 1
+            if stamp > last_time:
+                last_time = stamp
+        exits: int = 0
+        for record in (getattr(self, "exit_log", []) or []):
+            if not isinstance(record, dict):
+                continue
+            stamp = str(record.get("time") or "")
+            if not stamp.startswith(today):
+                continue
+            exits += 1
+            if stamp > last_time:
+                last_time = stamp
+        return {
+            "date": today,
+            "order_count": orders,
+            "fill_count": fills,
+            "buy_count": buys,
+            "sell_count": sells,
+            "blocked_count": int(counters.get(today, 0) or 0),
+            "exit_count": exits,
+            "last_time": last_time,
+        }
+
+    def _write_tick_prices(self) -> None:
+        """限频写最新 tick 价格快照（面板实时刷新用，不改交易逻辑）。
+
+        心跳是「处理完一根 bar」的语义，最快一分钟一次；价格距离面板需要
+        tick 级新鲜度，因此单独按秒限频落一个轻量文件。写失败只计数，
+        不影响行情处理与下单。
+        """
+        now = datetime.now()
+        last = getattr(self, "_last_tick_price_write", None)
+        interval = float(getattr(self, "tick_price_write_interval", 5.0) or 5.0)
+        if last is not None and (now - last).total_seconds() < interval:
+            return
+        self._last_tick_price_write = now
+
+        prices: dict = {}
+        ticks = getattr(getattr(self, "pbg", None), "last_ticks", {}) or {}
+        for vt_symbol, tick in ticks.items():
+            price = float(getattr(tick, "last_price", 0.0) or 0.0)
+            if price <= 0:
+                continue
+            dt = getattr(tick, "datetime", None)
+            prices[vt_symbol] = {
+                "price": round(price, 6),
+                "time": dt.isoformat() if isinstance(dt, datetime) else "",
+            }
+        payload = {
+            "schema_version": 1,
+            "strategy": self.strategy_name,
+            "writer": "strategy.tick",
+            "wall_time": now.astimezone().isoformat(timespec="seconds"),
+            "prices": prices,
+        }
+        base = Path(self.heartbeat_dir) if self.heartbeat_dir else Path.cwd() / "state"
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            path = base / f"tick_prices_{self.strategy_name}.json"
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            tmp.replace(path)
+        except OSError as exc:
+            self._log_throttled(
+                "tick_price_write", f"[行情] tick 价格快照写入失败: {exc}", 600
+            )
+
+    def _build_signal_metrics(self) -> dict:
+        """导出 CCI / ER / 允许做多 / 广度 / 最近风控否决（面板只读，不改交易）。"""
+        allowed_long = set(getattr(self, "allowed_long", set()) or set())
+        er_values = dict(getattr(self, "er_values", {}) or {})
+        prev_prices = dict(getattr(self, "prev_prices", {}) or {})
+        vetoes = self._state_dict("_last_risk_veto")
+        symbols: dict = {}
+        for vt_symbol, signal in (getattr(self, "signals", {}) or {}).items():
+            machine = getattr(signal, "machine", None)
+            veto: dict = dict(vetoes.get(vt_symbol, {}) or {})
+            symbols[vt_symbol] = {
+                "cci": round(float(getattr(machine, "cci", 0.0) or 0.0), 4),
+                "er": round(float(er_values.get(vt_symbol, 0.0) or 0.0), 4),
+                "allowed_long": bool(vt_symbol in allowed_long),
+                "target": int(getattr(machine, "target", 0) or 0),
+                "traded": bool(getattr(machine, "traded", False)),
+                "last_price": float(prev_prices.get(vt_symbol, 0.0) or 0.0),
+                "last_risk_veto": str(veto.get("reason") or ""),
+                "last_risk_veto_time": str(veto.get("time") or ""),
+            }
+        return {
+            "breadth": round(float(getattr(self, "market_breadth", 0.0) or 0.0), 4),
+            "max_positions": int(getattr(self, "max_positions", 0) or 0),
+            "allowed_long": sorted(allowed_long),
+            "symbols": symbols,
+            "today_events": self._build_today_events_summary(),
+        }
+
     def _write_heartbeat(self, dt) -> None:
         """写心跳文件（控制面板据此判断策略是否存活）
 
@@ -2098,6 +2414,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
             "strategy": self.strategy_name,
             "breadth": round(self.market_breadth, 4),
             "max_positions": self.max_positions,
+            # 运行态指标：面板刷新信号距离时从这里取当日 CCI/ER/允许做多/风控否决
+            "signal_metrics": self._build_signal_metrics(),
+            "today_events": self._build_today_events_summary(),
+            "last_risk_veto": dict(self._state_dict("_last_risk_veto")),
+            "account_balance": round(
+                float(getattr(self, "account_balance", 0.0) or 0.0), 2
+            ),
             "trend_filter_enabled": bool(self.use_trend_filter),
             "positions_verified": bool(self._positions_verified),
             "trading_blocked": bool(self._trading_blocked),
@@ -2129,6 +2452,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
             "gross_exposure": round(gross, 4),
             "available": round(max(0.0, 1.0 - gross), 4),
             "today_pnl": round(today_pnl, 2),
+            # 今日净值变动拆分：交易已实现（估算）+ 非交易项目（利息/费用等）
+            "today_realized_pnl": round(
+                float(getattr(self, "_today_realized_pnl", 0.0) or 0.0), 2
+            ),
+            "non_trading_pnl": round(
+                today_pnl - float(getattr(self, "_today_realized_pnl", 0.0) or 0.0), 2
+            ),
             "daily_nav": round(self._daily_nav, 2) if self._daily_nav else None,
             # 策略累计盈亏（相对首次启动时的基准净值，不含账户历史盈亏）
             "baseline_equity": (
@@ -2150,6 +2480,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
             # 存活与状态
             "last_tick_time": self._last_tick_time,
             "last_bar_time": self._last_bar_time,
+            "tick_price_file": (
+                str(Path(self.heartbeat_dir) / f"tick_prices_{self.strategy_name}.json")
+                if self.heartbeat_dir else ""
+            ),
             "tick_count": self._tick_count,
             "inited": bool(self.inited),
             "trading": bool(self.trading),
@@ -2220,21 +2554,25 @@ class TurtleUsHkStrategy(StrategyTemplate):
         return "\n".join(lines)
 
     def _auto_export_fills(self) -> None:
-        """每日收盘自动导出执行监控（P0-2），无需人工干预"""
-        if not self.fill_records:
-            return
+        """每日收盘自动导出执行监控（P0-2），无需人工干预
 
+        持仓快照每天写（空仓时只有表头），供日终对账区分「策略确认空仓」
+        与「快照缺失」；成交明细只在有成交记录时写。
+        """
         from pathlib import Path
 
         try:
             base = Path(self.fills_dir) if self.fills_dir else Path.cwd() / "output"
             base.mkdir(parents=True, exist_ok=True)
-            path = base / f"fills_live_{self.strategy_name}.csv"
-            self.export_fill_report(str(path))
 
-            # 同时导出持仓快照，供日终对账（reconcile.py）使用
+            # 持仓快照每天写，空仓也要写（仅表头），不能随成交明细一起跳过
             pos_path = base / f"positions_live_{self.strategy_name}.csv"
             self.export_positions(str(pos_path))
+
+            if not self.fill_records:
+                return
+            path = base / f"fills_live_{self.strategy_name}.csv"
+            self.export_fill_report(str(path))
         except Exception as exc:                # 导出失败不阻断交易
             self.write_log(f"[fills] 自动导出失败: {exc}")
 
@@ -2420,7 +2758,39 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 "inited": bool(machine.inited),
                 "traded": bool(machine.traded),
                 "rebase_next_add": bool(getattr(machine, "rebase_next_add", False)),
+                # 运行态指标：供信号距离报告按当前状态重算可交易性
+                "cci": float(getattr(machine, "cci", 0.0) or 0.0),
+                "er": float(
+                    (getattr(self, "er_values", {}) or {}).get(vt_symbol, 0.0) or 0.0
+                ),
+                "allowed_long": bool(
+                    vt_symbol in (getattr(self, "allowed_long", set()) or set())
+                ),
+                "last_risk_veto": str(
+                    self._state_dict("_last_risk_veto").get(vt_symbol, {}).get("reason")
+                    or ""
+                ),
             }
+            if self.use_weather_exit:
+                data[vt_symbol]["weather_exit_mode"] = str(
+                    getattr(machine, "weather_exit_mode", "") or ""
+                )
+                data[vt_symbol]["weather_graduated"] = bool(
+                    getattr(machine, "weather_graduated", False)
+                )
+                data[vt_symbol]["weather_graduation_enabled"] = bool(
+                    getattr(machine, "weather_graduation_enabled", False)
+                )
+                data[vt_symbol]["weather_graduation_n"] = float(
+                    getattr(machine, "weather_graduation_n", 0.0) or 0.0
+                )
+                cooldown_day = getattr(machine, "_giveback_cooldown_day", None)
+                data[vt_symbol]["giveback_cooldown_days"] = int(
+                    getattr(machine, "_giveback_cooldown_days", 0) or 0
+                )
+                data[vt_symbol]["giveback_cooldown_day"] = (
+                    cooldown_day.isoformat() if isinstance(cooldown_day, date) else None
+                )
             if getattr(machine, "profit_lock_trigger_n", 0.0) > 0:
                 data[vt_symbol]["hold_high"] = float(machine.hold_high)
                 data[vt_symbol]["lock_stop"] = float(machine.lock_stop)
@@ -2452,10 +2822,25 @@ class TurtleUsHkStrategy(StrategyTemplate):
             "peak_equity": float(self.peak_equity),
             "current_drawdown": float(self.current_drawdown),
             "pause_until": self.pause_until.isoformat() if self.pause_until else None,
+            "dd2_wait_recovery": bool(getattr(self, "_dd2_wait_recovery", False)),
+            "dd2_pause_count": int(getattr(self, "_dd2_pause_count", 0) or 0),
+            "hard_stopped": bool(getattr(self, "_hard_stopped", False)),
+            "reversal_gate_until": (
+                getattr(self, "_reversal_gate_until", None).isoformat()
+                if getattr(self, "_reversal_gate_until", None) else None
+            ),
+            "reversal_wait_recovery": bool(getattr(self, "_reversal_wait_recovery", False)),
+            "breadth_history": [
+                [day.isoformat(), float(breadth)]
+                for day, breadth in getattr(self, "_breadth_history", [])
+            ],
             "new_open_scale": float(self.new_open_scale),
             "account_balance": float(self.account_balance),
             "account_available": float(self.account_available),
             "daily_nav": self._daily_nav,
+            "today_realized_pnl": float(
+                getattr(self, "_today_realized_pnl", 0.0) or 0.0
+            ),
             "cost_basis": self.cost_basis,
             "signal_prices": self.signal_prices,
             "order_intents": self.order_intents,
@@ -2470,6 +2855,26 @@ class TurtleUsHkStrategy(StrategyTemplate):
             "positions_mismatch_logged": bool(self._positions_mismatch_logged),
             "order_counters": dict(self.__dict__.get("_order_counters") or {}),
             "hold_symbols": dict(self.__dict__.get("_hold_symbols") or {}),
+            "signal_metrics": self._build_signal_metrics(),
+            "today_events": self._build_today_events_summary(),
+            # 离场事件持久化：状态机只在内存保留，重启即丢，图表无法标注历史离场点
+            "last_exit_by_symbol": {
+                vt_symbol: dict(getattr(signal.machine, "last_exit", {}) or {})
+                for vt_symbol, signal in (getattr(self, "signals", {}) or {}).items()
+                if isinstance(getattr(signal.machine, "last_exit", None), dict)
+            },
+            "exit_events_by_symbol": {
+                vt_symbol: [
+                    dict(item) for item in (getattr(self, "exit_log", []) or [])[-20:]
+                    if isinstance(item, dict) and item.get("vt_symbol") == vt_symbol
+                ]
+                for vt_symbol in (getattr(self, "signals", {}) or {})
+            },
+            "today_event_counters": {
+                "blocked": dict(self._state_dict("_blocked_today")),
+                "last_at": dict(self._state_dict("_today_last_event_at")),
+            },
+            "last_risk_veto": dict(self._state_dict("_last_risk_veto")),
         }
 
         try:
@@ -2576,6 +2981,35 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 if getattr(machine, "profit_lock_trigger_n", 0.0) > 0:
                     machine.hold_high = float(fields.get("hold_high", 0.0) or 0.0)
                     machine.lock_stop = float(fields.get("lock_stop", 0.0) or 0.0)
+                if self.use_weather_exit:
+                    weather_mode = str(fields.get("weather_exit_mode", "") or "")
+                    weather_enabled = fields.get("weather_graduation_enabled")
+                    machine.weather_exit_mode = weather_mode
+                    # 旧快照里的弱市 2N 毕业不再生效，统一迁移到新规则。
+                    machine.weather_graduated = (
+                        bool(fields.get("weather_graduated", False))
+                        and weather_mode == "strong_close_all"
+                    )
+                    machine.weather_graduation_enabled = (
+                        bool(weather_enabled)
+                        if weather_enabled is not None
+                        else weather_mode == "strong_close_all"
+                    )
+                    machine.weather_graduation_n = (
+                        float(fields.get("weather_graduation_n", 0.0) or 0.0)
+                        if weather_mode == "strong_close_all"
+                        else 0.0
+                    )
+                    machine._giveback_cooldown_days = int(
+                        fields.get("giveback_cooldown_days", 0) or 0
+                    )
+                    cooldown_day = fields.get("giveback_cooldown_day")
+                    try:
+                        machine._giveback_cooldown_day = (
+                            date.fromisoformat(cooldown_day) if cooldown_day else None
+                        )
+                    except (TypeError, ValueError):
+                        machine._giveback_cooldown_day = None
                 self._restore_corporate_action_state(vt_symbol, fields, meta)
                 self._state_set("_restored_held").add(vt_symbol)
             elif saved_target != 0:
@@ -2610,6 +3044,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
             self.account_balance = float(runtime.get("account_balance", 0.0) or 0.0)
             self.account_available = float(runtime.get("account_available", 0.0) or 0.0)
             self._daily_nav = runtime.get("daily_nav", None)
+            self._today_realized_pnl = float(
+                runtime.get("today_realized_pnl", 0.0) or 0.0
+            )
             self.cost_basis = dict(runtime.get("cost_basis", {}) or {})
             self.signal_prices = dict(runtime.get("signal_prices", {}) or {})
             self.order_intents = dict(runtime.get("order_intents", {}) or {})
@@ -2618,6 +3055,24 @@ class TurtleUsHkStrategy(StrategyTemplate):
             self.prev_prices = dict(runtime.get("prev_prices", {}) or {})
             if self.use_corporate_actions:
                 self.prev_prices.update(self._state_dict("_ca_raw_closes"))
+            # 最近一次风控否决：重启后仍能在面板上解释「为什么没下单」
+            self.__dict__["_last_risk_veto"] = dict(
+                runtime.get("last_risk_veto", {}) or {}
+            )
+            event_counters = dict(runtime.get("today_event_counters") or {})
+            self.__dict__["_blocked_today"] = dict(
+                event_counters.get("blocked") or {}
+            )
+            self.__dict__["_today_last_event_at"] = dict(
+                event_counters.get("last_at") or {}
+            )
+            # 离场事件从快照恢复：面板 K 线据此标注历史离场点
+            for vt_symbol, raw_exit in (
+                runtime.get("last_exit_by_symbol") or {}
+            ).items():
+                signal = self.signals.get(vt_symbol)
+                if signal is not None and isinstance(raw_exit, dict):
+                    signal.machine.last_exit = dict(raw_exit)
             self.safety_mode = str(runtime.get("safety_mode", "normal"))
             self.funds_blocked = bool(runtime.get("funds_blocked", False))
             self._invalid_tick_count = int(
@@ -2641,6 +3096,33 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     self.pause_until = datetime.fromisoformat(pause_until)
                 except ValueError:
                     self.pause_until = None
+            self._dd2_wait_recovery = bool(runtime.get("dd2_wait_recovery", False))
+            self._dd2_pause_count = int(runtime.get("dd2_pause_count", 0) or 0)
+            # 硬止损状态必须持久化：重启后不得自动恢复交易
+            self._hard_stopped = bool(runtime.get("hard_stopped", False))
+            if self._hard_stopped:
+                self.write_log("账户级硬止损已在状态中标记，继续保持停手（需人工复核）")
+
+            gate_until = runtime.get("reversal_gate_until")
+            try:
+                self._reversal_gate_until = (
+                    datetime.fromisoformat(gate_until) if gate_until else None
+                )
+            except (TypeError, ValueError):
+                self._reversal_gate_until = None
+            self._reversal_wait_recovery = bool(
+                runtime.get("reversal_wait_recovery", False)
+            )
+            self._breadth_history = getattr(self, "_breadth_history", deque(maxlen=30))
+            self._breadth_history.clear()
+            for item in runtime.get("breadth_history", []) or []:
+                try:
+                    day, breadth = item
+                    self._breadth_history.append(
+                        (date.fromisoformat(day), float(breadth))
+                    )
+                except (TypeError, ValueError):
+                    continue
 
             # 账本里的 orderids 必须重建映射，供重启后 openOrder 回调路由。
             for intent_id, intent in self.order_ledger.items():
@@ -2817,7 +3299,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
             )
 
         # 心跳仍由 on_bars 写：心跳语义 = 「策略完整处理完一根 bar」。
+        # tick 价格另走限频快照，供面板做秒级距离重算。
         self.pbg.update_tick(tick)
+        if self.heartbeat_enabled and self.live_mode and self.trading:
+            self._write_tick_prices()
 
     @staticmethod
     def _hk_tick(price: float) -> float:
@@ -4021,6 +4506,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         # P1-3：更新市场广度与允许开仓集合
         if self.use_trend_filter:
             self._update_trend_selection()
+            self._record_reversal_breadth(self._last_daily_date)
 
         # P1-4：更新各标的 ADX
         if self.use_adx_filter:
@@ -4039,6 +4525,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         # 那时 equity 还是 capital，若写入会把「今日盈亏」基数变成初始资金。
         if self.live_mode and self.trading:
             self._daily_nav = self.equity
+            self._today_realized_pnl = 0.0
 
         # P0-3：每日收盘后落盘（防 IB 每日强制断线导致重启后失忆）
         # 同样只在已启动后保存，避免初始化阶段把 baseline_equity=0 写进文件。
@@ -4200,11 +4687,53 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 + "；".join(pending[:5]),
             )
 
+    def _weather_exit_profile(self) -> str:
+        """按当前市场广度选离场规则：强市收盘确认，弱市 2N 前保本，中性默认。"""
+        breadth: float = float(self.market_breadth)
+        if breadth >= float(self.breadth_strong):
+            return "strong_close_all"
+        if breadth < float(self.breadth_weak):
+            return "weak_breakeven_until_2n"
+        return ""
+
     def calculate_targets(self, bars: Dict[str, BarData]) -> None:
         """计算每个合约的目标"""
+        # 账户净值（IB NetLiquidation）尚未同步时，权重/敞口额度为 0：
+        # 若此时让状态机推进突破，traded 会被立刻消耗，而订单又被
+        # account_guard / symbol_weight 拦下，当天有效信号就此作废。
+        # 因此只推迟新开仓与加仓，止损、离场保持原样。
+        allow_new_open: bool = not self._account_not_ready()
+        if not allow_new_open:
+            self._log_throttled(
+                "new_open_deferred",
+                "[保护] 账户净值尚未同步：推迟新开仓/加仓，不消耗当日交易机会"
+                "（止损与离场照常执行）",
+                600,
+            )
         for vt_symbol, bar in bars.items():
             signal: TurtleSignal = self.signals[vt_symbol]
-            signal.on_bar(bar)
+            old_target: int = int(signal.machine.target)
+            signal.on_bar(bar, allow_new_open=allow_new_open)
+            if (
+                self.use_weather_exit
+                and old_target <= 0 < int(signal.machine.target)
+                and int(self.get_pos(vt_symbol)) == 0
+            ):
+                profile: str = self._weather_exit_profile()
+                signal.machine.weather_exit_mode = profile
+                signal.machine.weather_graduated = False
+                # 只有强市启用 MFE 3N 毕业；弱市保持 2N 前保本、达标后撤掉保本止损。
+                signal.machine.weather_graduation_enabled = (
+                    profile == "strong_close_all"
+                )
+                signal.machine.weather_graduation_n = (
+                    float(self.strong_weather_graduation_n)
+                    if profile == "strong_close_all"
+                    else 0.0
+                )
+                self.weather_exit_by_symbol[vt_symbol] = profile
+            elif self.use_weather_exit and int(signal.machine.target) == 0:
+                self.weather_exit_by_symbol.pop(vt_symbol, None)
             self.targets[vt_symbol] = signal.get_target()
             if getattr(signal.machine, "exit_events", None):
                 self._collect_exit_events(vt_symbol, signal.machine)
@@ -4250,6 +4779,60 @@ class TurtleUsHkStrategy(StrategyTemplate):
     # 组合层风控（P0-1 / P0-2 / P1-1）
     # 原则：只削减「实际下单量」，不回写状态机 target；平仓/减仓永不受限
     # ------------------------------------------------------------------
+    def _record_reversal_breadth(self, day: date | None) -> None:
+        """日K收盘后记录广度，供强转弱反转闸门使用。"""
+        if not self.use_reversal_gate or day is None:
+            return
+        if self._breadth_history and self._breadth_history[-1][0] == day:
+            return
+        self._breadth_history.append((day, float(self.market_breadth)))
+
+    def _update_reversal_gate(self, bar: BarData, scales: List[float]) -> None:
+        """广度由强转弱且组合回撤超阈值时，只降低新开仓规模，不平现有仓位。"""
+        if not self.use_reversal_gate:
+            return
+
+        if (
+            self._reversal_gate_until is not None
+            and bar.datetime >= self._reversal_gate_until
+        ):
+            self.write_log(
+                f"强市反转闸门结束（{self._reversal_gate_until}），恢复新开仓"
+            )
+            self._reversal_gate_until = None
+            self._reversal_wait_recovery = True
+
+        if (
+            self._reversal_wait_recovery
+            and self.market_breadth >= float(self.breadth_weak)
+        ):
+            self._reversal_wait_recovery = False
+
+        window: int = max(1, int(self.reversal_breadth_days))
+        recent: list[float] = [breadth for _, breadth in list(self._breadth_history)[-window:]]
+        strong_in_window: bool = any(
+            breadth >= float(self.breadth_strong) for breadth in recent
+        )
+        weak_now: bool = float(self.market_breadth) < float(self.breadth_weak)
+
+        if (
+            strong_in_window and weak_now
+            and self.current_drawdown >= float(self.reversal_giveback_pct)
+            and self._reversal_gate_until is None
+            and not self._reversal_wait_recovery
+        ):
+            self._reversal_gate_until = _advance_trading_days(
+                bar.datetime, int(self.reversal_pause_days)
+            )
+            self.write_log(
+                f"触发强市反转闸门：广度 {self.market_breadth:.1%}，"
+                f"回撤 {self.current_drawdown:.2%}，"
+                f"新开仓降至 {self.reversal_scale:g} 至 {self._reversal_gate_until}"
+            )
+
+        if self._reversal_gate_until is not None:
+            scales.append(float(self.reversal_scale))
+
     def _update_risk_state(self, bars: Dict[str, BarData]) -> None:
         """每根 bar 更新权益、回撤、暂停期与新开仓综合缩放系数
 
@@ -4314,10 +4897,32 @@ class TurtleUsHkStrategy(StrategyTemplate):
 
         bar: BarData = list(bars.values())[0]
 
-        # 3) 二级熔断暂停期（按日历日近似交易日）
+        # 3) 二级熔断暂停期（按港股交易日历）
         if self.pause_until is not None and bar.datetime >= self.pause_until:
-            self.write_log(f"回撤熔断暂停期结束（{self.pause_until}），恢复开仓")
             self.pause_until = None
+            if self.dd_level2 > 0 and self.current_drawdown >= self.dd_level2:
+                max_pauses = int(getattr(self, "dd_level2_max_pauses", 0) or 0)
+                count = int(getattr(self, "_dd2_pause_count", 0) or 0)
+                if max_pauses > 0 and count >= max_pauses:
+                    # 续停次数用尽：强制恢复并维持缩仓，
+                    # 避免净值口径异常（如回测无账户推送）时永久锁死
+                    self._dd2_wait_recovery = True
+                    self.write_log(
+                        f"回撤熔断续停已达上限 {max_pauses} 次（当前回撤 "
+                        f"{self.current_drawdown:.2%}），强制恢复开仓并维持缩仓"
+                    )
+                else:
+                    self._dd2_pause_count = count + 1
+                    self.pause_until = _advance_trading_days(
+                        bar.datetime, int(self.dd_level2_pause_days)
+                    )
+                    self.write_log(
+                        f"回撤熔断续期：当前回撤 {self.current_drawdown:.2%} "
+                        f"仍≥{self.dd_level2:.0%}，继续暂停开新仓至 {self.pause_until}"
+                    )
+            else:
+                self._dd2_wait_recovery = True
+                self.write_log("回撤熔断暂停期结束，恢复开仓")
 
         # 4) 综合新开仓系数：熔断与波动率取最小值，避免双重收缩
         scales: List[float] = [1.0]
@@ -4327,14 +4932,35 @@ class TurtleUsHkStrategy(StrategyTemplate):
 
         if self.dd_level2 > 0 and self.dd_level2 >= self.dd_level1:
             if self.current_drawdown >= self.dd_level2:
-                if self.pause_until is None:
-                    days: int = max(1, int(self.dd_level2_pause_days * 1.4))
-                    self.pause_until = bar.datetime + timedelta(days=days)
+                if self.pause_until is None and not self._dd2_wait_recovery:
+                    self._dd2_pause_count = int(
+                        getattr(self, "_dd2_pause_count", 0) or 0
+                    ) + 1
+                    self.pause_until = _advance_trading_days(
+                        bar.datetime, int(self.dd_level2_pause_days)
+                    )
                     self.write_log(
                         f"触发二级回撤熔断：当前回撤 {self.current_drawdown:.2%}，"
                         f"暂停开新仓至 {self.pause_until}"
                     )
-                scales.append(0.0)
+                if self.pause_until is not None:
+                    scales.append(0.0)
+            elif self._dd2_wait_recovery and self.current_drawdown <= self.dd_level2 * 0.8:
+                self._dd2_wait_recovery = False
+                self._dd2_pause_count = 0
+
+        # 5) 账户级硬止损：触发后清仓并停止新开仓，本次运行内不再恢复
+        if self.dd_hard_stop > 0 and not getattr(self, "_hard_stopped", False):
+            if self.current_drawdown >= self.dd_hard_stop:
+                self._hard_stopped = True
+                self.write_log(
+                    f"触发账户级硬止损：当前回撤 {self.current_drawdown:.2%} "
+                    f"≥{self.dd_hard_stop:.0%}，清仓并停止新开仓（需人工复核后重启）"
+                )
+        if getattr(self, "_hard_stopped", False):
+            scales.append(0.0)
+
+        self._update_reversal_gate(bar, scales)
 
         if self.vol_target > 0 and self.realized_vol > 0:
             raw: float = self.vol_target / self.realized_vol
@@ -4594,6 +5220,18 @@ class TurtleUsHkStrategy(StrategyTemplate):
         for vt_symbol, ret in returns.items():
             self.rs_values[vt_symbol] = ret - avg
 
+    @staticmethod
+    def realized_pnl_from_closing(old_basis: float, old_pos: int,
+                                  price: float, volume: float,
+                                  is_long: bool) -> float:
+        """按加权成本估算平仓已实现盈亏；同向加仓或持仓缺失记 0。"""
+        direction: float = 1.0 if is_long else -1.0
+        if old_pos == 0 or direction * old_basis >= 0:
+            return 0.0
+        avg_cost: float = abs(old_basis / old_pos)
+        close_vol: float = min(abs(old_pos), float(volume))
+        return (price - avg_cost) * close_vol * (1.0 if old_pos > 0 else -1.0)
+
     def on_trade(self, trade: TradeData) -> None:
         """成交回报：维护持仓成本（P1-16 敞口按成本计算用）与执行监控（P0-2）
 
@@ -4607,8 +5245,21 @@ class TurtleUsHkStrategy(StrategyTemplate):
 
         vt_symbol: str = trade.vt_symbol
         sign: float = 1.0 if trade.direction == Direction.LONG else -1.0
+        old_basis: float = self.cost_basis.get(vt_symbol, 0.0)
+        old_pos: int = int(getattr(self, "pos_data", {}).get(vt_symbol, 0) or 0)
+
+        # 反向成交 = 减仓/平仓：按加权成本反推该笔已实现盈亏（估算）。
+        # 同向加仓不产生已实现盈亏；pos_data 缺失时保守记 0。
+        current_realized: float = float(
+            getattr(self, "_today_realized_pnl", 0.0) or 0.0
+        )
+        self._today_realized_pnl = current_realized + self.realized_pnl_from_closing(
+            old_basis, old_pos, trade.price, trade.volume,
+            trade.direction == Direction.LONG,
+        )
+
         self.cost_basis[vt_symbol] = (
-            self.cost_basis.get(vt_symbol, 0.0) + sign * trade.price * trade.volume
+            old_basis + sign * trade.price * trade.volume
         )
 
         # P0-2 订单执行监控：记录成交价与信号价，计算滑点
@@ -4744,6 +5395,38 @@ class TurtleUsHkStrategy(StrategyTemplate):
             self.order_intents.get(vt_symbol, 0) + volume
         )
 
+    def _account_not_ready(self) -> bool:
+        """实盘账户净值（IB NetLiquidation）是否尚未同步。"""
+        return bool(
+            getattr(self, "live_mode", False)
+            and float(getattr(self, "account_balance", 0.0) or 0.0) <= 0
+        )
+
+    def _release_unconsumed_signals(self, plans: List[dict]) -> None:
+        """账户净值未就绪、没有发出任何新开仓委托时，释放当天交易机会。
+
+        step() 在目标变化时就置 traded=True，若订单随后被账户级风控拦下，
+        当天信号会被永久锁死。这里只对「未就绪」类否决回退状态机。
+        """
+        for plan in plans:
+            if not plan.get("release_signal") or plan.get("diff"):
+                continue
+            # 只释放「空仓 → 新开仓」的信号；已有持仓的加仓不能把级别清零
+            if not plan.get("is_open") or int(plan.get("pos", 0) or 0) != 0:
+                continue
+            signal = (getattr(self, "signals", {}) or {}).get(plan["vt_symbol"])
+            machine = getattr(signal, "machine", None)
+            if machine is None:
+                continue
+            machine.target = 0
+            machine.traded = False
+            self._log_throttled(
+                f"release_{plan['vt_symbol']}",
+                f"[保护] {plan['vt_symbol']} 账户净值未就绪、未发出委托；"
+                "已释放当日交易机会，净值同步后信号可重新触发",
+                600,
+            )
+
     def _risk_equity(self) -> float:
         """风控分母：实盘只用 IB 净值，回测保持 capital 以复现基线。
 
@@ -4769,9 +5452,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
             return target
 
         lot_size: int = int(self.lot_sizes.get(vt_symbol, 1)) or 1
-        cap_shares: int = int(
-            (self._risk_equity() * self.max_symbol_weight) / price / lot_size
-        ) * lot_size
+        risk_equity: float = float(self._risk_equity())
+        weight_budget: float = risk_equity * self.max_symbol_weight
+        cap_shares: int = int(weight_budget / price / lot_size) * lot_size
         cap_shares = max(0, cap_shares)
 
         if abs(target) <= cap_shares:
@@ -4783,7 +5466,26 @@ class TurtleUsHkStrategy(StrategyTemplate):
             capped: int = max(abs(pos), cap_shares)
         else:
             capped = cap_shares
-        return sign * capped
+        capped = sign * capped
+        self._log_throttled(
+            f"symbol_weight_{vt_symbol}",
+            f"[权重] {vt_symbol} 账户净值={risk_equity:,.2f} "
+            f"权重上限={self.max_symbol_weight:.0%} 权重额度={weight_budget:,.2f} "
+            f"价格={price:.4f} 每手={lot_size} 额度股数={cap_shares} "
+            f"原始目标={target} 裁剪后目标={capped}"
+            + ("（账户净值未就绪，权重额度为 0）" if risk_equity <= 0 else ""),
+            600,
+        )
+        self._record_risk_veto(
+            vt_symbol, "symbol_weight",
+            account_balance=float(getattr(self, "account_balance", 0.0) or 0.0),
+            risk_equity=risk_equity,
+            weight_budget=round(weight_budget, 2),
+            weight_cap=cap_shares,
+            raw_target=int(target),
+            capped_target=int(capped),
+        )
+        return capped
 
     def _cap_new_open_by_exposure(self, plans: List[dict], bars: Dict[str, BarData]) -> None:
         """按账户总敞口约束新增敞口（P0-1）。
@@ -4989,12 +5691,15 @@ class TurtleUsHkStrategy(StrategyTemplate):
             reasons.append("状态文件连续写入失败")
         silent: set = self._state_set("_silent_symbols")
         blocked: bool = False
+        account_not_ready: bool = self._account_not_ready()
         for p in plans:
             if not (p["is_open"] and p["diff"]):
                 continue
             if reasons or p.get("vt_symbol") in silent:
                 p["diff"] = 0
                 blocked = True
+                if account_not_ready:
+                    p["release_signal"] = True
                 self._record_plan_blocked(p, "account_guard")
         if blocked and reasons:
             self._log_throttled(
@@ -5154,7 +5859,11 @@ class TurtleUsHkStrategy(StrategyTemplate):
             else:
                 is_open = False
 
-            if is_open and target != 0:
+            if getattr(self, "_hard_stopped", False):
+                # 账户级硬止损：强制平掉全部持仓，不再新增敞口
+                target = 0
+                veto = "dd_hard_stop"
+            elif is_open and target != 0:
                 # P1-6 风险预算恒定：持仓数越少，单只预算越大
                 # （后续仍受单标权重上限与总敞口上限约束，不会无限放大）
                 if pos == 0 and self.use_risk_budget and self.max_positions > 0:
@@ -5196,12 +5905,17 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     # 二级熔断：连加仓也禁止，保持现有仓位
                     target = pos
                     veto = "dd_level2"
-                elif pos == 0 and self.new_open_scale < 1.0:
-                    # 一级熔断 / 高波动：仅缩减首次建仓
-                    scaled = int(target * self.new_open_scale / lot_size) * lot_size
-                    if scaled != target:
+                elif self.new_open_scale < 1.0:
+                    # 一级熔断 / 高波动：缩减所有新增敞口（开仓与加仓），
+                    # 已有仓位不动，避免深回撤里继续满额加仓摊成本
+                    delta: int = target - pos
+                    scaled_delta: int = (
+                        int(delta * self.new_open_scale / lot_size) * lot_size
+                    )
+                    new_target: int = pos + scaled_delta
+                    if new_target != target:
                         veto = "open_scale"
-                    target = scaled
+                    target = new_target
 
             # 时点股票池：非成员不新开仓（已持仓按原规则离场）
             if is_open and pos == 0 and target != 0:
@@ -5346,6 +6060,12 @@ class TurtleUsHkStrategy(StrategyTemplate):
             if target == 0 and pos == 0 and had_level:
                 machine.target = 0
 
+            # 账户净值未就绪导致的权重裁剪：不能消耗当天交易机会
+            release_signal: bool = bool(
+                veto in {"symbol_weight", "account_guard"}
+                and self._account_not_ready()
+            )
+
             # 排名分：做多按偏离度降序（越强越优先）；
             # 做空按「接近 MA60」排序（刚跌破的优先，与候选筛选保持一致）
             dev: float = self.deviation.get(vt_symbol, 0.0)
@@ -5363,11 +6083,15 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 "is_open": is_open,
                 "rank": rank_score,
                 "veto": veto,
+                "release_signal": release_signal,
                 "exit": self._exit_info_for(vt_symbol, bar, pos, diff),
             })
 
         # 阶段二：账户级总敞口 + 可用资金 / 当日亏损门禁。
         # 两者都只削减 is_open 的 plan，平仓/减仓不受影响。
+        # 在账户级门禁削减目标之前记录「通过全部过滤器」的合格信号；
+        # 之后的 exposure/cash/guards 只改变下单量，不改变指标是否达标。
+        self._record_qualified_signals(plans, bars)
         self._cap_new_open_by_exposure(plans, bars)
         # 数据陈旧时只允许平仓/减仓：历史日线缺口会让 ENTRYUP 过期，
         # 价格越过旧通道会被误判为突破（2026-11-20 小米假突破即此原因）。
@@ -5375,6 +6099,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         # 账户净值未到 / capital 口径错误 / 状态写盘失败 / 行情静默：禁止新开仓
         self._block_new_open_by_guards(plans)
         self._pretrade_cash_gate(plans, bars)
+        self._release_unconsumed_signals(plans)
 
         # 阶段三：所有委托统一走订单账本，保证唯一意图 ID 与幂等。
         self._submit_plans(plans, "close_only" if close_only else "normal")
@@ -5436,10 +6161,10 @@ class TurtleSignal:
 
         return int(unit)
 
-    def on_bar(self, bar: BarData) -> None:
+    def on_bar(self, bar: BarData, allow_new_open: bool = True) -> None:
         """K线推送"""
-        # 推送给状态机计算信号
-        self.machine.step(bar)
+        # 推送给状态机计算信号；账户前置条件未就绪时只推迟新开仓/加仓
+        self.machine.step(bar, allow_new_open=allow_new_open)
 
         # 无仓位时更新unit
         if not self.target:
