@@ -438,6 +438,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
     # 条件放宽：广度 >= breadth_strong（强趋势）时改用更低的 ER 阈值；0=不启用
     # 需要 use_trend_filter=true 才有市场广度；用于「趋势市放宽、震荡市收紧」。
     er_threshold_strong: float = 0.0
+    # 条件收紧：广度 < breadth_weak（弱市）时改用更高的 ER 阈值；0=不启用
+    er_threshold_weak: float = 0.0
+    # 市况自适应风险缩放：按广度分档压缩新增敞口（开仓+加仓），复用 new_open_scale
+    use_regime_risk: bool = False
+    regime_scale_strong: float = 1.0     # 广度 >= breadth_strong 时的敞口系数
+    regime_scale_normal: float = 1.0     # 广度介于 weak~strong 时的敞口系数
+    regime_scale_weak: float = 0.4       # 广度 < breadth_weak 时的敞口系数
     # P1-6 风险预算恒定（默认不启用）：持仓数越少、单只预算越大
     use_risk_budget: bool = False        # 是否启用动态单只仓位（基准数 / 当前持仓上限）
     risk_budget_base: int = 10           # 基准持仓数，通常等于股票池大小
@@ -660,6 +667,11 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "er_window",
         "er_threshold",
         "er_threshold_strong",
+        "er_threshold_weak",
+        "use_regime_risk",
+        "regime_scale_strong",
+        "regime_scale_normal",
+        "regime_scale_weak",
         # P1-6 风险预算恒定
         "use_risk_budget",
         "risk_budget_base",
@@ -1366,6 +1378,12 @@ class TurtleUsHkStrategy(StrategyTemplate):
             and self.market_breadth >= self.breadth_strong
         ):
             return self.er_threshold_strong
+        if (
+            getattr(self, "er_threshold_weak", 0.0) > 0
+            and self.use_trend_filter
+            and self.market_breadth < self.breadth_weak
+        ):
+            return max(self.er_threshold, float(self.er_threshold_weak))
         return self.er_threshold
 
     def _record_signal_blocked(
@@ -4965,6 +4983,16 @@ class TurtleUsHkStrategy(StrategyTemplate):
         if self.vol_target > 0 and self.realized_vol > 0:
             raw: float = self.vol_target / self.realized_vol
             scales.append(max(self.vol_scale_min, min(self.vol_scale_max, raw)))
+
+        # 6) 市况自适应：弱市按比例压缩新增敞口（复用 new_open_scale 的增量缩放）
+        if getattr(self, "use_regime_risk", False):
+            breadth: float = float(getattr(self, "market_breadth", 1.0) or 1.0)
+            if breadth >= float(self.breadth_strong):
+                scales.append(float(getattr(self, "regime_scale_strong", 1.0) or 1.0))
+            elif breadth >= float(self.breadth_weak):
+                scales.append(float(getattr(self, "regime_scale_normal", 1.0) or 1.0))
+            else:
+                scales.append(float(getattr(self, "regime_scale_weak", 1.0) or 1.0))
 
         self.new_open_scale = min(scales)
 
