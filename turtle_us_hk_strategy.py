@@ -408,6 +408,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
     dd_level2_max_pauses: int = 3        # 续停次数上限（0=不限制）；防止净值口径异常时永久锁死
     # 账户级硬止损：回撤达阈值后清仓并停止新开仓；0=不启用
     dd_hard_stop: float = 0.0
+    # 硬止损冷却恢复：冷却 N 个交易日后以降级敞口恢复；0=永久停手（需人工复核）
+    dd_hard_stop_cooldown_days: int = 0
+    dd_hard_stop_recover_scale: float = 0.3
+    dd_hard_stop_max_recoveries: int = 2   # 最多恢复次数；0=不限制
     # 组合层强市反转闸门：广度在 N 日内由强转弱且组合回撤超阈值，只限制新开仓
     use_reversal_gate: bool = False
     reversal_breadth_days: int = 3
@@ -641,6 +645,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "dd_level2_pause_days",
         "dd_level2_max_pauses",
         "dd_hard_stop",
+        "dd_hard_stop_cooldown_days",
+        "dd_hard_stop_recover_scale",
+        "dd_hard_stop_max_recoveries",
         "use_reversal_gate",
         "reversal_breadth_days",
         "reversal_giveback_pct",
@@ -788,6 +795,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "_dd2_wait_recovery",
         "_dd2_pause_count",
         "_hard_stopped",
+        "_hard_stop_until",
+        "_hard_stop_armed",
+        "_hard_stop_count",
+        "_hard_stop_recovering",
         "_reversal_gate_until",
         "_reversal_wait_recovery",
         "new_open_scale",
@@ -967,6 +978,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
         self._dd2_wait_recovery: bool = False           # 暂停结束后，回撤明显回落前不再重复熔断
         self._dd2_pause_count: int = 0                   # 二级熔断续停次数（用于上限兜底）
         self._hard_stopped: bool = False                 # 账户级硬止损已触发：清仓并停止新开仓
+        self._hard_stop_until: datetime | None = None    # 冷却截止时间；None 表示永久停手
+        self._hard_stop_armed: bool = True                # 是否允许再次触发（回撤收窄后重新武装）
+        self._hard_stop_count: int = 0                    # 已恢复次数
+        self._hard_stop_recovering: bool = False          # 冷却结束后的降级运行期
         self._breadth_history: deque = deque(maxlen=30)  # (date, breadth)，强转弱反转检测
         self._reversal_gate_until: datetime | None = None
         self._reversal_wait_recovery: bool = False
@@ -2843,6 +2858,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
             "dd2_wait_recovery": bool(getattr(self, "_dd2_wait_recovery", False)),
             "dd2_pause_count": int(getattr(self, "_dd2_pause_count", 0) or 0),
             "hard_stopped": bool(getattr(self, "_hard_stopped", False)),
+            "hard_stop_until": (
+                getattr(self, "_hard_stop_until", None).isoformat()
+                if getattr(self, "_hard_stop_until", None) else None
+            ),
+            "hard_stop_armed": bool(getattr(self, "_hard_stop_armed", True)),
+            "hard_stop_count": int(getattr(self, "_hard_stop_count", 0) or 0),
+            "hard_stop_recovering": bool(getattr(self, "_hard_stop_recovering", False)),
             "reversal_gate_until": (
                 getattr(self, "_reversal_gate_until", None).isoformat()
                 if getattr(self, "_reversal_gate_until", None) else None
@@ -3118,6 +3140,17 @@ class TurtleUsHkStrategy(StrategyTemplate):
             self._dd2_pause_count = int(runtime.get("dd2_pause_count", 0) or 0)
             # 硬止损状态必须持久化：重启后不得自动恢复交易
             self._hard_stopped = bool(runtime.get("hard_stopped", False))
+            self._hard_stop_armed = bool(runtime.get("hard_stop_armed", True))
+            self._hard_stop_count = int(runtime.get("hard_stop_count", 0) or 0)
+            self._hard_stop_recovering = bool(
+                runtime.get("hard_stop_recovering", False)
+            )
+            hard_until: str | None = runtime.get("hard_stop_until")
+            if hard_until:
+                try:
+                    self._hard_stop_until = datetime.fromisoformat(hard_until)
+                except ValueError:
+                    self._hard_stop_until = None
             if self._hard_stopped:
                 self.write_log("账户级硬止损已在状态中标记，继续保持停手（需人工复核）")
 
@@ -4967,16 +5000,66 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 self._dd2_wait_recovery = False
                 self._dd2_pause_count = 0
 
-        # 5) 账户级硬止损：触发后清仓并停止新开仓，本次运行内不再恢复
-        if self.dd_hard_stop > 0 and not getattr(self, "_hard_stopped", False):
-            if self.current_drawdown >= self.dd_hard_stop:
-                self._hard_stopped = True
+        # 5) 账户级硬止损：触发后清仓；冷却到期以降级敞口恢复
+        if (
+            self.dd_hard_stop > 0
+            and getattr(self, "_hard_stop_armed", True)
+            and not getattr(self, "_hard_stopped", False)
+            and self.current_drawdown >= self.dd_hard_stop
+        ):
+            self._hard_stopped = True
+            self._hard_stop_armed = False
+            cooldown = int(getattr(self, "dd_hard_stop_cooldown_days", 0) or 0)
+            self._hard_stop_until = (
+                _advance_trading_days(bar.datetime, cooldown) if cooldown > 0 else None
+            )
+            if self._hard_stop_until is not None:
                 self.write_log(
                     f"触发账户级硬止损：当前回撤 {self.current_drawdown:.2%} "
-                    f"≥{self.dd_hard_stop:.0%}，清仓并停止新开仓（需人工复核后重启）"
+                    f"≥{self.dd_hard_stop:.0%}，清仓；冷却至 "
+                    f"{self._hard_stop_until} 后降级恢复"
                 )
+            else:
+                self.write_log(
+                    f"触发账户级硬止损：当前回撤 {self.current_drawdown:.2%} "
+                    f"≥{self.dd_hard_stop:.0%}，清仓并永久停手（需人工复核）"
+                )
+
+        # 冷却到期：按恢复次数上限决定降级恢复还是永久停手
+        if getattr(self, "_hard_stopped", False) and getattr(self, "_hard_stop_until", None):
+            if bar.datetime >= self._hard_stop_until:
+                max_rec = int(getattr(self, "dd_hard_stop_max_recoveries", 0) or 0)
+                count = int(getattr(self, "_hard_stop_count", 0) or 0)
+                if max_rec > 0 and count >= max_rec:
+                    self._hard_stop_until = None
+                    self.write_log(
+                        f"硬止损恢复次数已达上限 {max_rec}，转为永久停手"
+                    )
+                else:
+                    self._hard_stopped = False
+                    self._hard_stop_until = None
+                    self._hard_stop_recovering = True
+                    self._hard_stop_count = count + 1
+                    self.write_log(
+                        f"硬止损冷却结束，以降级敞口恢复（第 {self._hard_stop_count} 次）"
+                    )
+
         if getattr(self, "_hard_stopped", False):
             scales.append(0.0)
+        elif getattr(self, "_hard_stop_recovering", False):
+            scales.append(
+                float(getattr(self, "dd_hard_stop_recover_scale", 0.3) or 0.3)
+            )
+
+        # 回撤收窄到阈值 80% 以下：结束降级并重新武装
+        if (
+            self.dd_hard_stop > 0
+            and not getattr(self, "_hard_stop_armed", True)
+            and not getattr(self, "_hard_stopped", False)
+            and self.current_drawdown <= self.dd_hard_stop * 0.8
+        ):
+            self._hard_stop_armed = True
+            self._hard_stop_recovering = False
 
         self._update_reversal_gate(bar, scales)
 
