@@ -620,6 +620,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
     close_confirm_disaster_n: float = 1.0
     initial_stop_n: float = 0.0
     initial_stop_until_mfe_n: float = 1.0
+    use_fixed_stop_only: bool = False   # True=只用 2N 固定止损，不与通道取高
     # 早期收紧止损：净值/初始未达 early_stop_until_ratio 时，用 early_stop_n 倍 N 止损
     early_stop_n: float = 0.0
     early_stop_until_ratio: float = 1.30
@@ -826,6 +827,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "close_confirm_mode",
         "close_confirm_disaster_n",
         "initial_stop_n",
+        "use_fixed_stop_only",
         "early_stop_n",
         "early_stop_until_ratio",
         "initial_stop_until_mfe_n",
@@ -928,6 +930,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 close_confirm_disaster_n=self.close_confirm_disaster_n,
                 initial_stop_n=self.initial_stop_n,
                 initial_stop_until_mfe_n=self.initial_stop_until_mfe_n,
+                fixed_stop_only=self.use_fixed_stop_only,
                 fail_breakout_days=self.fail_breakout_days,
                 fail_breakout_offset_n=self.fail_breakout_offset_n,
                 time_stop_days=self.time_stop_days,
@@ -5623,6 +5626,16 @@ class TurtleUsHkStrategy(StrategyTemplate):
 
         vt_symbol: str = trade.vt_symbol
         sign: float = 1.0 if trade.direction == Direction.LONG else -1.0
+
+        # 开仓/加仓成交后用实际成交价更新开仓价，保证 2N 止损基于真实成本
+        if trade.offset == Offset.OPEN:
+            state = self.signals.get(vt_symbol)
+            machine = getattr(state, "machine", None)
+            if machine is not None:
+                if trade.direction == Direction.LONG:
+                    machine.long_entry = float(trade.price)
+                else:
+                    machine.entry_down = float(trade.price)
         old_basis: float = self.cost_basis.get(vt_symbol, 0.0)
         old_pos: int = int(getattr(self, "pos_data", {}).get(vt_symbol, 0) or 0)
 
