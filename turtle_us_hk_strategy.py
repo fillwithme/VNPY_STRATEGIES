@@ -405,6 +405,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
     dd_level1_scale: float = 0.5         # 一级回撤触发后，新开仓缩放系数
     dd_level2: float = 0.0               # 二级回撤阈值；0=不启用
     dd_level2_pause_days: int = 10       # 二级回撤触发后，暂停开新仓的交易日数
+    dd_level2_clear_position: bool = True  # 二级熔断触发时是否清仓（False=只停新开仓）
+    dd_level2_force_recover_scale: float = 0.3  # 续停上限用尽后强制恢复时的敞口系数
     dd_level2_max_pauses: int = 3        # 续停次数上限（0=不限制）；防止净值口径异常时永久锁死
     # 账户级硬止损：回撤达阈值后清仓并停止新开仓；0=不启用
     dd_hard_stop: float = 0.0
@@ -444,8 +446,37 @@ class TurtleUsHkStrategy(StrategyTemplate):
     er_threshold_strong: float = 0.0
     # 条件收紧：广度 < breadth_weak（弱市）时改用更高的 ER 阈值；0=不启用
     er_threshold_weak: float = 0.0
+    # 净值三层分区：按 净值/初始资金 分四区压缩新增敞口
+    use_equity_tier: bool = False
+    equity_tier_guard_ratio: float = 0.90     # 保护区上限（净值/初始）
+    equity_tier_recover_ratio: float = 1.00   # 恢复区上限
+    equity_tier_attack_ratio: float = 1.20    # 进攻区下限
+    equity_tier_guard_scale: float = 0.20
+    equity_tier_recover_scale: float = 0.40
+    equity_tier_normal_scale: float = 0.60
+    equity_tier_attack_scale: float = 1.00
     # 市况自适应风险缩放：按广度分档压缩新增敞口（开仓+加仓），复用 new_open_scale
     use_regime_risk: bool = False
+    # 长期趋势过滤：池内等权（主）+ 恒指（辅）跌破 MA200 时压缩做多名额
+    use_long_trend_filter: bool = False
+    long_trend_window: int = 200
+    long_trend_mode: str = "pool"        # pool / both
+    long_trend_weak_cap: int = 2         # 趋势向下时做多名额上限
+    long_trend_hsi_file: str = ""        # 恒指日线 CSV（兼容旧配置）
+    benchmark_symbol: str = ""           # 基准标的（从库读日线，优先于 CSV）
+    benchmark_interval: str = "d"
+    # 长期趋势风险缩放：趋势向下时压缩单笔风险与加仓档数，保持标的分散
+    use_long_trend_risk: bool = False
+    long_trend_risk_scale: float = 0.5
+    long_trend_unit_cut: int = 2
+    # V 型反转保护：跌破 MA200 但短期强势反弹时，暂缓降风险
+    long_trend_rebound_days: int = 20
+    long_trend_rebound_pct: float = 0.10
+    # 慢熊判定：价格低于 MA200 + MA200 下行 + 近期持续下跌，三者同时满足才降风险
+    slow_bear_slope_days: int = 20
+    slow_bear_slope_pct: float = -0.02   # MA200 回看窗口下行超过 2% 才算慢熊
+    slow_bear_ret_days: int = 60
+    slow_bear_ret_pct: float = -0.05
     regime_scale_strong: float = 1.0     # 广度 >= breadth_strong 时的敞口系数
     regime_scale_normal: float = 1.0     # 广度介于 weak~strong 时的敞口系数
     regime_scale_weak: float = 0.4       # 广度 < breadth_weak 时的敞口系数
@@ -589,6 +620,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
     close_confirm_disaster_n: float = 1.0
     initial_stop_n: float = 0.0
     initial_stop_until_mfe_n: float = 1.0
+    # 早期收紧止损：净值/初始未达 early_stop_until_ratio 时，用 early_stop_n 倍 N 止损
+    early_stop_n: float = 0.0
+    early_stop_until_ratio: float = 1.30
     fail_breakout_days: int = 0
     fail_breakout_offset_n: float = 0.0
     time_stop_days: int = 0
@@ -643,6 +677,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "dd_level1_scale",
         "dd_level2",
         "dd_level2_pause_days",
+        "dd_level2_clear_position",
+        "dd_level2_force_recover_scale",
         "dd_level2_max_pauses",
         "dd_hard_stop",
         "dd_hard_stop_cooldown_days",
@@ -675,7 +711,31 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "er_threshold",
         "er_threshold_strong",
         "er_threshold_weak",
+        "use_equity_tier",
+        "equity_tier_guard_ratio",
+        "equity_tier_recover_ratio",
+        "equity_tier_attack_ratio",
+        "equity_tier_guard_scale",
+        "equity_tier_recover_scale",
+        "equity_tier_normal_scale",
+        "equity_tier_attack_scale",
         "use_regime_risk",
+        "use_long_trend_filter",
+        "long_trend_window",
+        "long_trend_mode",
+        "long_trend_weak_cap",
+        "long_trend_hsi_file",
+        "benchmark_symbol",
+        "benchmark_interval",
+        "use_long_trend_risk",
+        "long_trend_risk_scale",
+        "long_trend_unit_cut",
+        "long_trend_rebound_days",
+        "long_trend_rebound_pct",
+        "slow_bear_slope_days",
+        "slow_bear_slope_pct",
+        "slow_bear_ret_days",
+        "slow_bear_ret_pct",
         "regime_scale_strong",
         "regime_scale_normal",
         "regime_scale_weak",
@@ -766,6 +826,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "close_confirm_mode",
         "close_confirm_disaster_n",
         "initial_stop_n",
+        "early_stop_n",
+        "early_stop_until_ratio",
         "initial_stop_until_mfe_n",
         "fail_breakout_days",
         "fail_breakout_offset_n",
@@ -2175,6 +2237,23 @@ class TurtleUsHkStrategy(StrategyTemplate):
         if self.account_balance > 0:
             return self.account_balance
         return self.equity
+
+    def _equity_tier_scale(self) -> float:
+        """净值三层分区：按 净值/初始资金 返回新增敞口系数。
+
+        保护区（亏损）最小、进攻区（利润垫足够）最大，
+        让早期回撤受限，同时保留小仓位参与行情，避免完全踏空。
+        """
+        if not getattr(self, "use_equity_tier", False) or self.capital <= 0:
+            return 1.0
+        ratio: float = float(self.equity) / float(self.capital)
+        if ratio < float(getattr(self, "equity_tier_guard_ratio", 0.90)):
+            return float(getattr(self, "equity_tier_guard_scale", 0.20))
+        if ratio < float(getattr(self, "equity_tier_recover_ratio", 1.00)):
+            return float(getattr(self, "equity_tier_recover_scale", 0.40))
+        if ratio < float(getattr(self, "equity_tier_attack_ratio", 1.20)):
+            return float(getattr(self, "equity_tier_normal_scale", 0.60))
+        return float(getattr(self, "equity_tier_attack_scale", 1.00))
 
     def _record_risk_veto(self, vt_symbol: str, reason: str, **details: Any) -> None:
         """记录最近一次风控否决，供心跳/状态文件与信号距离面板读取。"""
@@ -4534,7 +4613,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
             dq = self.daily_closes.get(vt_symbol)
             if dq is None:
                 maxlen: int = max(
-                    self.vol_lookback, self.trend_window, self.rs_window
+                    self.vol_lookback, self.trend_window, self.rs_window,
+                    int(getattr(self, "long_trend_window", 200) or 200)
+                    + int(getattr(self, "slow_bear_slope_days", 20) or 20),
                 ) + 1
                 dq = deque(maxlen=maxlen)
                 self.daily_closes[vt_symbol] = dq
@@ -4891,6 +4972,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
             equity_t = equity_{t-1} + Σ pos_i × (price_t − price_{t-1})
         交易成本不在此扣除（占权益比例极小，不影响回撤阈值判定）。
         """
+        self._force_clear: bool = False
         # 1) 权益递推（回测 / 账户数据未到达时使用）
         for vt_symbol, bar in bars.items():
             prev: float | None = self.prev_prices.get(vt_symbol)
@@ -4958,6 +5040,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     # 续停次数用尽：强制恢复并维持缩仓，
                     # 避免净值口径异常（如回测无账户推送）时永久锁死
                     self._dd2_wait_recovery = True
+                    self._dd2_force_recover = True
                     self.write_log(
                         f"回撤熔断续停已达上限 {max_pauses} 次（当前回撤 "
                         f"{self.current_drawdown:.2%}），强制恢复开仓并维持缩仓"
@@ -4996,8 +5079,11 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     )
                 if self.pause_until is not None:
                     scales.append(0.0)
+                    if getattr(self, "dd_level2_clear_position", True):
+                        self._force_clear = True
             elif self._dd2_wait_recovery and self.current_drawdown <= self.dd_level2 * 0.8:
                 self._dd2_wait_recovery = False
+                self._dd2_force_recover = False
                 self._dd2_pause_count = 0
 
         # 5) 账户级硬止损：触发后清仓；冷却到期以降级敞口恢复
@@ -5046,6 +5132,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
 
         if getattr(self, "_hard_stopped", False):
             scales.append(0.0)
+            self._force_clear = True
         elif getattr(self, "_hard_stop_recovering", False):
             scales.append(
                 float(getattr(self, "dd_hard_stop_recover_scale", 0.3) or 0.3)
@@ -5077,6 +5164,44 @@ class TurtleUsHkStrategy(StrategyTemplate):
             else:
                 scales.append(float(getattr(self, "regime_scale_weak", 1.0) or 1.0))
 
+        # 6.5) 二级熔断续停用尽后的降级恢复
+        if getattr(self, "_dd2_force_recover", False):
+            scales.append(
+                float(getattr(self, "dd_level2_force_recover_scale", 0.3) or 0.3)
+            )
+
+        # 7) 净值三层分区：早期本金保护、后期用利润加码
+        scales.append(self._equity_tier_scale())
+
+        # 8) 早期收紧止损：净值未达目标前用 early_stop_n 倍 N 止损
+        if getattr(self, "early_stop_n", 0) > 0 and self.capital > 0:
+            ratio_now: float = float(self.equity) / float(self.capital)
+            early: bool = ratio_now < float(
+                getattr(self, "early_stop_until_ratio", 1.30) or 1.30
+            )
+            stop_n: float = float(self.early_stop_n) if early else 0.0
+            until_mfe: float = 99.0 if early else 0.0
+            for state in getattr(self, "signals", {}).values():
+                machine = getattr(state, "machine", None)
+                if machine is None:
+                    continue
+                machine.initial_stop_n = stop_n
+                machine.initial_stop_until_mfe_n = until_mfe
+
+        # 9) 长期趋势风险缩放：趋势向下时降单笔风险、减加仓档数（保持标的分散）
+        if getattr(self, "use_long_trend_risk", False):
+            base_unit: int = int(self.unit_limit or 1)
+            weak: bool = self._long_trend_ok(self._last_daily_date) is False
+            if weak:
+                scales.append(
+                    float(getattr(self, "long_trend_risk_scale", 0.5) or 0.5)
+                )
+            cut: int = int(getattr(self, "long_trend_unit_cut", 2) or 0) if weak else 0
+            for state in getattr(self, "signals", {}).values():
+                machine = getattr(state, "machine", None)
+                if machine is not None:
+                    machine.unit_limit = max(1, base_unit - cut)
+
         self.new_open_scale = min(scales)
 
     def _update_realized_vol(self) -> None:
@@ -5098,6 +5223,141 @@ class TurtleUsHkStrategy(StrategyTemplate):
         matrix = np.vstack([r[-n:] for r in returns_list])
         mean_rets = matrix.mean(axis=0)
         self.realized_vol = float(np.std(mean_rets) * np.sqrt(252))
+
+    def _pool_long_trend_ok(self) -> bool | None:
+        """池内等权是否处于慢熊：True=慢熊（需降风险），False=正常，None=数据不足。"""
+        window: int = int(getattr(self, "long_trend_window", 200) or 200)
+        slope: int = int(getattr(self, "slow_bear_slope_days", 20) or 20)
+        rows: List[np.ndarray] = []
+        for dq in self.daily_closes.values():
+            closes = list(dq)
+            if len(closes) >= window + slope:
+                rows.append(np.asarray(closes, dtype=float))
+        if len(rows) < 2:
+            return None
+        n: int = min(len(r) for r in rows)
+        arr: np.ndarray = np.vstack([r[-n:] for r in rows])
+        base: np.ndarray = arr[:, 0]
+        if np.any(base <= 0):
+            return None
+        eq: np.ndarray = (arr / base[:, None]).mean(axis=0)
+        return self._is_slow_bear(eq)
+
+    def _is_slow_bear(self, series: np.ndarray) -> bool:
+        """慢熊判定：价格 < MA200、MA200 下行、近期持续下跌，三者同时满足。
+
+        V 型反转的特征是"价格跌破 MA200 但 MA200 仍在上行"，
+        因此不会触发；只有均线本身转向下、且近期持续下跌才算慢熊。
+        """
+        window: int = int(getattr(self, "long_trend_window", 200) or 200)
+        slope: int = int(getattr(self, "slow_bear_slope_days", 20) or 20)
+        ret_days: int = int(getattr(self, "slow_bear_ret_days", 60) or 60)
+        ret_pct: float = float(getattr(self, "slow_bear_ret_pct", -0.05) or -0.05)
+        if len(series) < window + slope:
+            return False
+        ma: float = float(series[-window:].mean())
+        price: float = float(series[-1])
+        if price >= ma:
+            return False
+        ma_prev: float = float(series[-window - slope:-slope].mean())
+        slope_pct: float = (
+            (ma - ma_prev) / ma if ma > 0 else 0.0
+        )
+        if slope_pct >= float(getattr(self, "slow_bear_slope_pct", -0.02) or -0.02):
+            return False
+        n: int = min(ret_days + 1, len(series))
+        ret: float = float(series[-1] / series[-n] - 1.0)
+        return ret < ret_pct
+
+    def _load_hsi_closes(self) -> None:
+        if getattr(self, "_hsi_loaded", False):
+            return
+        self._hsi_loaded = True
+        self._hsi_closes: List[tuple] = []
+        path: str = str(getattr(self, "long_trend_hsi_file", "") or "")
+        if not path:
+            return
+        try:
+            file = Path(path)
+            if not file.exists():
+                return
+            rows: List[tuple] = []
+            with file.open(encoding="utf-8-sig") as handle:
+                for line in handle:
+                    parts = line.strip().split(",")
+                    if len(parts) < 2 or parts[0] == "date":
+                        continue
+                    rows.append((date.fromisoformat(parts[0]), float(parts[1])))
+            self._hsi_closes = rows
+        except Exception:
+            self._hsi_closes = []
+
+    def _load_benchmark_rows(self, day: date | None) -> None:
+        """从数据库加载基准标的日线（一次性），只取 day 之前的数据。"""
+        if getattr(self, "_bench_loaded", False):
+            return
+        self._bench_loaded = True
+        self._bench_closes: List[tuple] = []
+        vt_symbol: str = str(getattr(self, "benchmark_symbol", "") or "")
+        if not vt_symbol:
+            return
+        try:
+            from vnpy.trader.database import get_database
+            from vnpy.trader.constant import Exchange as _Exchange, Interval as _Interval
+
+            symbol, exchange = vt_symbol.split(".")
+            interval = _Interval(str(getattr(self, "benchmark_interval", "d") or "d"))
+            bars = get_database().load_bar_data(
+                symbol, _Exchange(exchange), interval,
+                datetime(2010, 1, 1, tzinfo=_HK_TZ),
+                datetime(2030, 1, 1, tzinfo=_HK_TZ),
+            )
+            self._bench_closes = [
+                (bar.datetime.date(), float(bar.close_price))
+                for bar in bars
+                if bar.close_price > 0
+            ]
+        except Exception:
+            self._bench_closes = []
+
+    def _hsi_long_trend_ok(self, day: date | None) -> bool | None:
+        """基准是否处于慢熊：True=慢熊，False=正常，None=数据不足。"""
+        if day is None:
+            return None
+        window: int = int(getattr(self, "long_trend_window", 200) or 200)
+        rows: List[float]
+        if str(getattr(self, "benchmark_symbol", "") or ""):
+            self._load_benchmark_rows(day)
+            rows = [
+                close for d, close in self._bench_closes
+                if day is None or d < day
+            ]
+        else:
+            self._load_hsi_closes()
+            rows = [
+                close for d, close in self._hsi_closes
+                if day is None or d < day
+            ]
+        if len(rows) < window:
+            return None
+        arr: np.ndarray = np.asarray(rows, dtype=float)
+        return self._is_slow_bear(arr)
+
+    def _long_trend_ok(self, day: date | None) -> bool:
+        """慢熊判定：both 模式下需池内与基准同时为慢熊才降风险。"""
+        if not (
+            getattr(self, "use_long_trend_filter", False)
+            or getattr(self, "use_long_trend_risk", False)
+        ):
+            return True
+        pool_bear: bool | None = self._pool_long_trend_ok()
+        mode: str = str(getattr(self, "long_trend_mode", "pool") or "pool")
+        if mode != "both":
+            return pool_bear is not True
+        hsi_bear: bool | None = self._hsi_long_trend_ok(day)
+        if pool_bear is None or hsi_bear is None:
+            return True
+        return not (pool_bear and hsi_bear)
 
     def _update_trend_selection(self) -> None:
         """按市场广度动态决定多空名额，并筛选允许开仓的标的（P1-3 + P1-10）
@@ -5159,6 +5419,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
         else:
             long_cap = self.max_long_weak if self.max_long_weak > 0 else self.max_pos_weak
             short_cap = self.max_short_weak
+
+        # 长期趋势过滤：池内等权（主）+ 恒指（辅）跌破 MA200 时压缩做多名额
+        if getattr(self, "use_long_trend_filter", False):
+            if self._long_trend_ok(self._last_daily_date) is False:
+                long_cap = min(
+                    long_cap, int(getattr(self, "long_trend_weak_cap", 2) or 2)
+                )
 
         self.max_positions = long_cap + short_cap
         self.long_cap = long_cap
@@ -6013,9 +6280,17 @@ class TurtleUsHkStrategy(StrategyTemplate):
                         veto = "fixed_budget"
 
                 if self.new_open_scale <= 0:
-                    # 二级熔断：连加仓也禁止，保持现有仓位
-                    target = pos
-                    veto = "dd_level2"
+                    if getattr(self, "_force_clear", False):
+                        # 二级熔断/硬止损：清仓离场，避免持仓在熔断期继续下跌
+                        target = 0
+                        veto = (
+                            "dd_hard_stop"
+                            if getattr(self, "_hard_stopped", False)
+                            else "dd_level2"
+                        )
+                    else:
+                        # 其他缩放来源（波动率/反转闸门）：保持现有仓位
+                        target = pos
                 elif self.new_open_scale < 1.0:
                     # 一级熔断 / 高波动：缩减所有新增敞口（开仓与加仓），
                     # 已有仓位不动，避免深回撤里继续满额加仓摊成本
