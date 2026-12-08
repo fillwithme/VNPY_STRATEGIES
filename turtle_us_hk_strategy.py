@@ -621,6 +621,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
     initial_stop_n: float = 0.0
     initial_stop_until_mfe_n: float = 1.0
     use_fixed_stop_only: bool = False   # True=只用 2N 固定止损，不与通道取高
+    exit_down_ratchet: bool = True      # 持仓期间通道止损只上移、不下移
+    exit_window_above: int = 0          # 价格≥买入价时的通道天数（0=用 exit_window）
+    exit_window_below: int = 0          # 价格<买入价时的通道天数（0=关闭双通道）
+    anchor_entry_price: bool = False    # True=开仓价只在首开锚定，加仓不抬高
+    anchor_entry_atr_pct: float = 0.0    # >0 时按 ATR/价格 自动决定是否锚定
+    profit_protect_n: float = 0.0        # >0 时从最高档价回撤 N 倍 ATR 保护利润
+    use_add2_stop: bool = False          # True=分档止损只认第 2 档价
     # 早期收紧止损：净值/初始未达 early_stop_until_ratio 时，用 early_stop_n 倍 N 止损
     early_stop_n: float = 0.0
     early_stop_until_ratio: float = 1.30
@@ -828,6 +835,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "close_confirm_disaster_n",
         "initial_stop_n",
         "use_fixed_stop_only",
+        "exit_down_ratchet",
+        "exit_window_above",
+        "exit_window_below",
+        "anchor_entry_price",
+        "anchor_entry_atr_pct",
+        "profit_protect_n",
+        "use_add2_stop",
         "early_stop_n",
         "early_stop_until_ratio",
         "initial_stop_until_mfe_n",
@@ -931,6 +945,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 initial_stop_n=self.initial_stop_n,
                 initial_stop_until_mfe_n=self.initial_stop_until_mfe_n,
                 fixed_stop_only=self.use_fixed_stop_only,
+                exit_down_ratchet=self.exit_down_ratchet,
+                exit_window_above=self.exit_window_above,
+                exit_window_below=self.exit_window_below,
+                anchor_entry_price=self.anchor_entry_price,
+                anchor_entry_atr_pct=self.anchor_entry_atr_pct,
+                profit_protect_n=self.profit_protect_n,
+                use_add2_stop=self.use_add2_stop,
                 fail_breakout_days=self.fail_breakout_days,
                 fail_breakout_offset_n=self.fail_breakout_offset_n,
                 time_stop_days=self.time_stop_days,
@@ -5632,9 +5653,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
             state = self.signals.get(vt_symbol)
             machine = getattr(state, "machine", None)
             if machine is not None:
-                if trade.direction == Direction.LONG:
+                # 只在首开时锚定开仓价；加仓成交不应抬高 2N 止损基准
+                if trade.direction == Direction.LONG and machine.long_entry <= 0:
                     machine.long_entry = float(trade.price)
-                else:
+                elif trade.direction == Direction.SHORT and machine.entry_down <= 0:
                     machine.entry_down = float(trade.price)
         old_basis: float = self.cost_basis.get(vt_symbol, 0.0)
         old_pos: int = int(getattr(self, "pos_data", {}).get(vt_symbol, 0) or 0)
