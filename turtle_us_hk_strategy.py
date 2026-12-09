@@ -386,7 +386,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
     allow_short: bool = True        # 是否允许做空
     lot_sizes: dict = {}            # vt_symbol -> 每手股数（港股如 {"700-HKD-STK.SEHK": 100}，缺省按 1）
     capital: int = 10_000_000       # 风险预算基准资金（仅用于计算 unit 的名义基准，非实时净值）
-    auto_capital: bool = False      # 是否按 IB NetLiquidation 自动同步 capital（默认关闭）
+    auto_capital: bool = False      # 是否按 IB NetLiquidation 自动同步 capital（默认关闭；回测时跟随递推净值）
+    backtest_forward_trade: bool = True  # 回测时把成交转发给 on_trade，使成本敞口/账本与实盘一致
     risk_level: float = 0.002       # 单笔单位仓位风险比例：1 unit 波动 1N 的亏损占 capital 的比例；
                                     # 配合 2N 止损，单 unit 最大亏损 = 2 * capital * risk_level（默认 0.2%）
     risk_levels: dict = {}          # vt_symbol -> risk_level 分档覆盖（未命中回退到 risk_level；趋势/成长股 0.004、低波动价值股 0.001）
@@ -671,6 +672,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "lot_sizes",
         "capital",
         "auto_capital",
+        "backtest_forward_trade",
         "risk_level",
         "risk_levels",
         "json_path",
@@ -1684,12 +1686,17 @@ class TurtleUsHkStrategy(StrategyTemplate):
         """
         if not self.auto_capital:
             return
-        if self.account_balance <= 0:
-            return
         if not hasattr(self, "signals"):
             return
+        # 回测没有账户推送：用策略逐 bar 递推的净值代替 NetLiquidation，
+        # 让回测与实盘同样「按当前净值定仓」，而不是始终按初始 capital。
+        balance: float = float(self.account_balance)
+        if not self.live_mode and balance <= 0:
+            balance = float(getattr(self, "equity", 0.0) or 0.0)
+        if balance <= 0:
+            return
 
-        new_capital: int = int(self.account_balance)
+        new_capital: int = int(balance)
         if new_capital <= 0:
             return
 
@@ -1702,10 +1709,11 @@ class TurtleUsHkStrategy(StrategyTemplate):
         for signal in self.signals.values():
             signal.capital = new_capital
 
-        self.write_log(
-            f"[capital] auto_capital 已跟随 IB 净值: "
-            f"{old_capital:,} -> {new_capital:,}"
-        )
+        if self.live_mode:
+            self.write_log(
+                f"[capital] auto_capital 已跟随 IB 净值: "
+                f"{old_capital:,} -> {new_capital:,}"
+            )
 
     def _broker_net_positions(self) -> Dict[str, int]:
         """读取券商净持仓（只保留本策略标的）。
@@ -4026,6 +4034,21 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 reason,
             )
 
+    def update_trade(self, trade: TradeData) -> None:
+        """组合引擎成交回调。
+
+        实盘由 bootstrap 的成交事件转发器另行调用 on_trade，这里不重复；
+        回测引擎只调用 update_trade，若不转发则 cost_basis 恒为 0，
+        use_cost_exposure 口径下总敞口上限形同虚设。转发放在模板更新
+        pos_data 之前，保证 on_trade 读到的是成交前持仓。
+        """
+        if not self.live_mode and getattr(self, "backtest_forward_trade", True):
+            try:
+                self.on_trade(trade)
+            except Exception as exc:
+                self.write_log(f"[trade] 回测转发 on_trade 失败: {exc}")
+        super().update_trade(trade)
+
     def update_order(self, order: OrderData) -> None:
         """组合引擎回调：先更新模板状态，再同步订单账本。"""
         super().update_order(order)
@@ -4450,6 +4473,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     values.extend(updated)
                 if symbol in self.prev_prices:
                     self.prev_prices[symbol] *= factor
+                # 送转/拆股：总成本不变，成本口径的持仓计数按股数比例放大（仅回测维护）
+                cost_pos = self.__dict__.get("_cost_pos")
+                if cost_pos and symbol in cost_pos:
+                    cost_pos[symbol] = int(round(cost_pos[symbol] * event.share_ratio))
                 if event.new_lot_size:
                     self.lot_sizes = dict(self.lot_sizes)
                     self.lot_sizes[symbol] = event.new_lot_size
@@ -5228,6 +5255,11 @@ class TurtleUsHkStrategy(StrategyTemplate):
 
         self.new_open_scale = min(scales)
 
+
+        # 回测无账户推送：auto_capital 开启时用递推净值同步定仓本金（与实盘口径一致）
+        if not self.live_mode and self.auto_capital:
+            self._sync_capital_from_account()
+
     def _update_realized_vol(self) -> None:
         """等权组合日收益率的年化已实现波动率（P1-1）"""
         returns_list: List[np.ndarray] = []
@@ -5640,8 +5672,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
         买入累加成本、卖出递减、做空则为负值，平仓后自然归零。
 
         注意：StrategyTemplate 没有 on_trade 方法，只有 update_trade；
-        因此不能调用 super().on_trade()。本回调由 bootstrap 的成交事件
-        转发器调用（与 update_trade 相互独立）。
+        因此不能调用 super().on_trade()。实盘由 bootstrap 的成交事件
+        转发器调用；回测由 update_trade 转发（backtest_forward_trade）。
         """
         self._on_trade_update(trade)
 
@@ -5671,9 +5703,26 @@ class TurtleUsHkStrategy(StrategyTemplate):
             trade.direction == Direction.LONG,
         )
 
-        self.cost_basis[vt_symbol] = (
-            old_basis + sign * trade.price * trade.volume
-        )
+        # 成本维护：同向加仓累加成交额；反向减仓按比例扣减原成本，清仓归零。
+        # 旧写法按「卖出价 × 数量」扣减，盈利回合平仓后留下负余额，
+        # 下一轮买入被抵消，按成本计的总敞口被低估、0.8 上限失效。
+        # _cost_pos 是 cost_basis 自己的持仓计数，不依赖 pos_data 的更新时序；
+        # 仅回测启用：实盘敞口取 IB 均价与市值的较大者，cost_basis 只是兜底，
+        # 且重启后无可靠的持仓计数起点，保持旧写法。
+        new_basis: float = old_basis + sign * trade.price * trade.volume
+        if not self.live_mode:
+            cost_pos: Dict[str, int] = self.__dict__.setdefault("_cost_pos", {})
+            basis_pos: int = int(cost_pos.get(vt_symbol, 0))
+            remaining: int = basis_pos + int(sign * trade.volume)
+            if basis_pos and (basis_pos > 0) != (sign > 0):
+                if remaining == 0:
+                    new_basis = 0.0
+                elif (remaining > 0) == (basis_pos > 0):
+                    new_basis = old_basis * remaining / basis_pos
+                else:
+                    new_basis = sign * trade.price * abs(remaining)   # 反手
+            cost_pos[vt_symbol] = remaining
+        self.cost_basis[vt_symbol] = new_basis
 
         # P0-2 订单执行监控：记录成交价与信号价，计算滑点
         signal_price: float = self.signal_prices.get(vt_symbol, 0.0)
@@ -5936,7 +5985,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     if broker_cost > 0:
                         cost = broker_cost * abs(pos)
                 # 旧写法（2026-11-22 按要求恢复）：只按 cost_basis 计，不回退市值。
-                # 回测引擎不调用 on_trade，cost_basis 恒为 0，已有持仓敞口按 0 计；
+                # 回测由 update_trade 转发 on_trade 维护 cost_basis（backtest_forward_trade）；
+                # 关闭转发时 cost_basis 恒为 0，已有持仓敞口按 0 计（旧口径）。
                 # 实盘下一行仍取与市值的较大者，不受影响。
                 value: float = cost
                 if live:
@@ -6442,6 +6492,16 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     if pos - target > max_add:
                         target = pos - max_add
                         veto = "short_addon_cap"
+
+            # 目标可能被风控覆盖（硬止损 / 二级熔断清仓把加仓目标改成 0）：
+            # 按最终目标重算是否属于新增敞口。否则清仓单仍带 is_open=True，
+            # 会被总敞口/资金门禁当成开仓清零，硬止损形同虚设。
+            if target > pos:
+                is_open = pos >= 0
+            elif target < pos:
+                is_open = pos <= 0
+            else:
+                is_open = False
 
             diff: int = int((target - pos) / lot_size) * lot_size
 
