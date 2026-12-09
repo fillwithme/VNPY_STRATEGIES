@@ -627,6 +627,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
     exit_window_below: int = 0          # 价格<买入价时的通道天数（0=关闭双通道）
     anchor_entry_price: bool = False    # True=开仓价只在首开锚定，加仓不抬高
     anchor_entry_atr_pct: float = 0.0    # >0 时按 ATR/价格 自动决定是否锚定
+    anchor_freeze_at_entry: bool = False  # True=开仓时判定一次并冻结，持仓中不重判
+    veto_log_all: bool = False           # True=加仓被拦也写 signal_blocked（含 stage 列）
     profit_protect_n: float = 0.0        # >0 时从最高档价回撤 N 倍 ATR 保护利润
     use_add2_stop: bool = False          # True=分档止损只认第 2 档价
     # 早期收紧止损：净值/初始未达 early_stop_until_ratio 时，用 early_stop_n 倍 N 止损
@@ -842,6 +844,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "exit_window_below",
         "anchor_entry_price",
         "anchor_entry_atr_pct",
+        "anchor_freeze_at_entry",
+        "veto_log_all",
         "profit_protect_n",
         "use_add2_stop",
         "early_stop_n",
@@ -952,6 +956,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 exit_window_below=self.exit_window_below,
                 anchor_entry_price=self.anchor_entry_price,
                 anchor_entry_atr_pct=self.anchor_entry_atr_pct,
+                anchor_freeze_at_entry=self.anchor_freeze_at_entry,
                 profit_protect_n=self.profit_protect_n,
                 use_add2_stop=self.use_add2_stop,
                 fail_breakout_days=self.fail_breakout_days,
@@ -1076,6 +1081,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
         self.daily_closes: Dict[str, deque] = {}        # vt_symbol -> 日收盘价序列（波动率计算）
         self.realized_vol: float = 0.0                  # 组合已实现年化波动率
         self.new_open_scale: float = 1.0                # 本期新开仓综合缩放系数
+        self._open_scale_winner: str = ""               # 取得最小值（即实际生效）的缩放来源
+        self.scale_detail: dict[str, float] = {}        # 各缩放来源 -> 系数，用于否决归因
 
         # P1-3 自适应选股状态
         self.allowed_symbols: set = set(vt_symbols)     # 允许新开仓的标的集合（多空并集）
@@ -1498,19 +1505,24 @@ class TurtleUsHkStrategy(StrategyTemplate):
         target: int,
         pos: int,
         reason: str,
+        stage: str = "open",
     ) -> None:
-        """P0 诊断：有信号却最终没下单时，按「标的×交易日」记录一次原因。
+        """P0 诊断：有信号却最终没下单时，按「标的×交易日×阶段」记录一次原因。
 
         只写诊断（日志 + CSV），不改变任何交易行为。同一标的同一天只记第一条，
-        因此看到的是当天最先生效的原因。
+        因此看到的是当天最先生效的原因。stage 区分首开(open)与加仓(add)，
+        加仓记录需显式开启 veto_log_all。
         """
+        # 默认只记首开；加仓量级大，未开启时不写文件以免污染产物
+        if stage != "open" and not getattr(self, "veto_log_all", False):
+            return
         self._record_risk_veto(
             vt_symbol, reason,
             desired=int(desired), target=int(target), price=float(price),
             account_balance=float(getattr(self, "account_balance", 0.0) or 0.0),
         )
         try:
-            key = f"{day.isoformat()}|{vt_symbol}"
+            key = f"{day.isoformat()}|{vt_symbol}|{stage}"
             seen = self._state_set("_blocked_probe_seen")
             if key in seen:
                 return
@@ -1540,7 +1552,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
         try:
             base = Path(self.fills_dir)
             base.mkdir(parents=True, exist_ok=True)
-            path = base / "signal_blocked.csv"
+            # 首开与加仓分开写文件：历史 CSV 固定 10 列，新增列会导致列错位，
+            # 因此不扩展 schema，改用文件名区分阶段。
+            prefix = "signal_blocked" if stage == "open" else "signal_blocked_add"
+            path = base / f"{prefix}.csv"
             new: bool = not path.exists()
             header = ["date", "vt_symbol", "desired", "target", "pos", "price",
                       "lot", "lot_value", "reason", "level"]
@@ -1552,7 +1567,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     writer.writerow(header)
                 writer.writerow(row)
             # 按交易日分片：面板只读当日分片，不再扫描整份主 CSV
-            shard = base / f"signal_blocked_{day.strftime('%Y%m%d')}.csv"
+            shard = base / f"{prefix}_{day.strftime('%Y%m%d')}.csv"
             new_shard: bool = not shard.exists()
             with shard.open("a", encoding="utf-8-sig", newline="") as stream:
                 writer = csv.writer(stream)
@@ -1581,6 +1596,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
             int(plan.get("target", 0) or 0),
             int(plan.get("pos", 0) or 0),
             reason,
+            stage=("add" if int(plan.get("pos", 0) or 0) else "open"),
         )
 
     def _alert(self, level: str, key: str, msg: str) -> None:
@@ -4970,7 +4986,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
             return
         self._breadth_history.append((day, float(self.market_breadth)))
 
-    def _update_reversal_gate(self, bar: BarData, scales: List[float]) -> None:
+    def _update_reversal_gate(
+        self, bar: BarData, scales: List[float], scale_names: List[str]
+    ) -> None:
         """广度由强转弱且组合回撤超阈值时，只降低新开仓规模，不平现有仓位。"""
         if not self.use_reversal_gate:
             return
@@ -5014,7 +5032,15 @@ class TurtleUsHkStrategy(StrategyTemplate):
             )
 
         if self._reversal_gate_until is not None:
-            scales.append(float(self.reversal_scale))
+            self._push_scale(scales, scale_names, "reversal", self.reversal_scale)
+
+    @staticmethod
+    def _push_scale(
+        scales: List[float], names: List[str], name: str, value: float
+    ) -> None:
+        """追加缩放系数并记录来源，供否决归因区分是哪一层在起作用。"""
+        scales.append(float(value))
+        names.append(name)
 
     def _update_risk_state(self, bars: Dict[str, BarData]) -> None:
         """每根 bar 更新权益、回撤、暂停期与新开仓综合缩放系数
@@ -5111,9 +5137,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
 
         # 4) 综合新开仓系数：熔断与波动率取最小值，避免双重收缩
         scales: List[float] = [1.0]
+        scale_names: List[str] = ["base"]
 
         if self.dd_level1 > 0 and self.current_drawdown >= self.dd_level1:
-            scales.append(self.dd_level1_scale)
+            self._push_scale(scales, scale_names, "dd_level1", self.dd_level1_scale)
 
         if self.dd_level2 > 0 and self.dd_level2 >= self.dd_level1:
             if self.current_drawdown >= self.dd_level2:
@@ -5129,7 +5156,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
                         f"暂停开新仓至 {self.pause_until}"
                     )
                 if self.pause_until is not None:
-                    scales.append(0.0)
+                    self._push_scale(scales, scale_names, "dd_level2", 0.0)
                     if getattr(self, "dd_level2_clear_position", True):
                         self._force_clear = True
             elif self._dd2_wait_recovery and self.current_drawdown <= self.dd_level2 * 0.8:
@@ -5182,11 +5209,11 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     )
 
         if getattr(self, "_hard_stopped", False):
-            scales.append(0.0)
+            self._push_scale(scales, scale_names, "dd_hard_stop", 0.0)
             self._force_clear = True
         elif getattr(self, "_hard_stop_recovering", False):
-            scales.append(
-                float(getattr(self, "dd_hard_stop_recover_scale", 0.3) or 0.3)
+            self._push_scale(
+                scales, scale_names, "dd_hard_stop_recover", float(getattr(self, "dd_hard_stop_recover_scale", 0.3) or 0.3)
             )
 
         # 回撤收窄到阈值 80% 以下：结束降级并重新武装
@@ -5199,30 +5226,31 @@ class TurtleUsHkStrategy(StrategyTemplate):
             self._hard_stop_armed = True
             self._hard_stop_recovering = False
 
-        self._update_reversal_gate(bar, scales)
+        self._update_reversal_gate(bar, scales, scale_names)
 
         if self.vol_target > 0 and self.realized_vol > 0:
             raw: float = self.vol_target / self.realized_vol
-            scales.append(max(self.vol_scale_min, min(self.vol_scale_max, raw)))
+            self._push_scale(scales, scale_names, "vol_target", max(self.vol_scale_min, min(self.vol_scale_max, raw)))
 
         # 6) 市况自适应：弱市按比例压缩新增敞口（复用 new_open_scale 的增量缩放）
         if getattr(self, "use_regime_risk", False):
             breadth: float = float(getattr(self, "market_breadth", 1.0) or 1.0)
             if breadth >= float(self.breadth_strong):
-                scales.append(float(getattr(self, "regime_scale_strong", 1.0) or 1.0))
+                _regime: float = float(getattr(self, "regime_scale_strong", 1.0) or 1.0)
             elif breadth >= float(self.breadth_weak):
-                scales.append(float(getattr(self, "regime_scale_normal", 1.0) or 1.0))
+                _regime = float(getattr(self, "regime_scale_normal", 1.0) or 1.0)
             else:
-                scales.append(float(getattr(self, "regime_scale_weak", 1.0) or 1.0))
+                _regime = float(getattr(self, "regime_scale_weak", 1.0) or 1.0)
+            self._push_scale(scales, scale_names, "regime", _regime)
 
         # 6.5) 二级熔断续停用尽后的降级恢复
         if getattr(self, "_dd2_force_recover", False):
-            scales.append(
-                float(getattr(self, "dd_level2_force_recover_scale", 0.3) or 0.3)
+            self._push_scale(
+                scales, scale_names, "dd_level2_force_recover", float(getattr(self, "dd_level2_force_recover_scale", 0.3) or 0.3)
             )
 
         # 7) 净值三层分区：早期本金保护、后期用利润加码
-        scales.append(self._equity_tier_scale())
+        self._push_scale(scales, scale_names, "equity_tier", self._equity_tier_scale())
 
         # 8) 早期收紧止损：净值未达目标前用 early_stop_n 倍 N 止损
         if getattr(self, "early_stop_n", 0) > 0 and self.capital > 0:
@@ -5244,8 +5272,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
             base_unit: int = int(self.unit_limit or 1)
             weak: bool = self._long_trend_ok(self._last_daily_date) is False
             if weak:
-                scales.append(
-                    float(getattr(self, "long_trend_risk_scale", 0.5) or 0.5)
+                self._push_scale(
+                    scales, scale_names, "long_trend_risk",
+                    float(getattr(self, "long_trend_risk_scale", 0.5) or 0.5),
                 )
             cut: int = int(getattr(self, "long_trend_unit_cut", 2) or 0) if weak else 0
             for state in getattr(self, "signals", {}).values():
@@ -5253,7 +5282,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 if machine is not None:
                     machine.unit_limit = max(1, base_unit - cut)
 
-        self.new_open_scale = min(scales)
+        _best: int = min(range(len(scales)), key=lambda i: scales[i])
+        self.new_open_scale = scales[_best]
+        self._open_scale_winner = scale_names[_best]
+        self.scale_detail = dict(zip(scale_names, scales))
 
 
         # 回测无账户推送：auto_capital 开启时用递推净值同步定仓本金（与实盘口径一致）
@@ -5984,13 +6016,10 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     broker_cost: float = self._broker_avg_cost(vt_symbol)
                     if broker_cost > 0:
                         cost = broker_cost * abs(pos)
-                # 旧写法（2026-11-22 按要求恢复）：只按 cost_basis 计，不回退市值。
+                # 成本与市值取较大者：与实盘一致，避免盈利持仓的市值敞口被低估。
                 # 回测由 update_trade 转发 on_trade 维护 cost_basis（backtest_forward_trade）；
-                # 关闭转发时 cost_basis 恒为 0，已有持仓敞口按 0 计（旧口径）。
-                # 实盘下一行仍取与市值的较大者，不受影响。
-                value: float = cost
-                if live:
-                    value = max(value, market_value)
+                # 关闭转发时 cost_basis 为 0，退化为按市值计，不会漏计敞口。
+                value: float = max(cost, market_value)
             else:
                 value = market_value
 
@@ -6326,6 +6355,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 # 账户级硬止损：强制平掉全部持仓，不再新增敞口
                 target = 0
                 veto = "dd_hard_stop"
+            elif getattr(self, "_force_clear", False):
+                # 二级熔断清仓：与硬止损同级，无条件平仓。
+                # 旧写法放在 is_open 分支内，而 is_open 只代表"目标相对持仓增加"，
+                # 纯持仓（target == pos）进不去，导致 dd_level2_clear_position=True
+                # 实际不会平掉任何真实持仓。
+                target = 0
+                veto = "dd_level2"
             elif is_open and target != 0:
                 # P1-6 风险预算恒定：持仓数越少，单只预算越大
                 # （后续仍受单标权重上限与总敞口上限约束，不会无限放大）
@@ -6365,17 +6401,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
                         veto = "fixed_budget"
 
                 if self.new_open_scale <= 0:
-                    if getattr(self, "_force_clear", False):
-                        # 二级熔断/硬止损：清仓离场，避免持仓在熔断期继续下跌
-                        target = 0
-                        veto = (
-                            "dd_hard_stop"
-                            if getattr(self, "_hard_stopped", False)
-                            else "dd_level2"
-                        )
-                    else:
-                        # 其他缩放来源（波动率/反转闸门）：保持现有仓位
-                        target = pos
+                    # 缩放到 0 但不是强平（硬止损 / 二级清仓已在上面处理）：
+                    # 保持现有仓位，只暂停新开仓
+                    target = pos
                 elif self.new_open_scale < 1.0:
                     # 一级熔断 / 高波动：缩减所有新增敞口（开仓与加仓），
                     # 已有仓位不动，避免深回撤里继续满额加仓摊成本
@@ -6385,7 +6413,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     )
                     new_target: int = pos + scaled_delta
                     if new_target != target:
-                        veto = "open_scale"
+                        veto = f"open_scale:{getattr(self, '_open_scale_winner', '')}"
                     target = new_target
 
             # 时点股票池：非成员不新开仓（已持仓按原规则离场）
@@ -6532,10 +6560,22 @@ class TurtleUsHkStrategy(StrategyTemplate):
             # P0 诊断：先记录（此时级别仍在），再回退状态机（不改变交易行为）
             bar_dt = getattr(bar, "datetime", None)
             day: date = bar_dt.date() if isinstance(bar_dt, datetime) else self._today()
-            if diff == 0 and pos == 0 and (desired or had_level):
-                reason: str = veto or ("unit_zero" if not desired else "lot_rounding")
+            # 空仓未成交必定记录；持仓中的加仓被拦只在 veto_log_all 时记录，
+            # 否则会与首开原因混在一起，无法区分是哪一层在拦加仓。
+            veto_reason: str = veto
+            if not veto_reason:
+                if not desired:
+                    veto_reason = "unit_zero"
+                elif pos == 0:
+                    veto_reason = "lot_rounding"
+                else:
+                    veto_reason = ""      # 纯持有，不是被拦
+            _log_all: bool = bool(getattr(self, "veto_log_all", False))
+            if (diff == 0 and veto_reason and (desired or had_level)
+                    and (pos == 0 or _log_all)):
                 self._record_signal_blocked(
-                    vt_symbol, day, price, desired, target, pos, reason
+                    vt_symbol, day, price, desired, target, pos, veto_reason,
+                    stage=("add" if pos else "open"),
                 )
 
             if target == 0 and pos == 0 and had_level:
