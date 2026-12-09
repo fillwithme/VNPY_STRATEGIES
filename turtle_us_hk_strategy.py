@@ -637,6 +637,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
     anchor_entry_price: bool = False    # True=开仓价只在首开锚定，加仓不抬高
     anchor_entry_atr_pct: float = 0.0    # >0 时按 ATR/价格 自动决定是否锚定
     anchor_freeze_at_entry: bool = False  # True=开仓时判定一次并冻结，持仓中不重判
+    anchor_alpha: float = -1.0          # -1=关闭；0=全锚定、1=全不锚定、中间值连续插值
     veto_log_all: bool = False           # True=加仓被拦也写 signal_blocked（含 stage 列）
     profit_protect_n: float = 0.0        # >0 时从最高档价回撤 N 倍 ATR 保护利润
     use_add2_stop: bool = False          # True=分档止损只认第 2 档价
@@ -863,6 +864,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "anchor_entry_price",
         "anchor_entry_atr_pct",
         "anchor_freeze_at_entry",
+        "anchor_alpha",
         "veto_log_all",
         "profit_protect_n",
         "use_add2_stop",
@@ -976,6 +978,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 anchor_entry_price=self.anchor_entry_price,
                 anchor_entry_atr_pct=self.anchor_entry_atr_pct,
                 anchor_freeze_at_entry=self.anchor_freeze_at_entry,
+                anchor_alpha=self.anchor_alpha,
                 profit_protect_n=self.profit_protect_n,
                 use_add2_stop=self.use_add2_stop,
                 addon_require_profit_n=self.addon_require_profit_n,
