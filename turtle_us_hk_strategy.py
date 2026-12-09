@@ -640,6 +640,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
     veto_log_all: bool = False           # True=加仓被拦也写 signal_blocked（含 stage 列）
     profit_protect_n: float = 0.0        # >0 时从最高档价回撤 N 倍 ATR 保护利润
     use_add2_stop: bool = False          # True=分档止损只认第 2 档价
+    addon_require_profit_n: float = 0.0  # >0：第2档起加仓需价格≥首开突破价+该值×N
     # 早期收紧止损：净值/初始未达 early_stop_until_ratio 时，用 early_stop_n 倍 N 止损
     early_stop_n: float = 0.0
     early_stop_until_ratio: float = 1.30
@@ -865,6 +866,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "veto_log_all",
         "profit_protect_n",
         "use_add2_stop",
+        "addon_require_profit_n",
         "early_stop_n",
         "early_stop_until_ratio",
         "initial_stop_until_mfe_n",
@@ -976,6 +978,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 anchor_freeze_at_entry=self.anchor_freeze_at_entry,
                 profit_protect_n=self.profit_protect_n,
                 use_add2_stop=self.use_add2_stop,
+                addon_require_profit_n=self.addon_require_profit_n,
                 fail_breakout_days=self.fail_breakout_days,
                 fail_breakout_offset_n=self.fail_breakout_offset_n,
                 time_stop_days=self.time_stop_days,
