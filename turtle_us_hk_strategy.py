@@ -407,6 +407,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
     dd_level2: float = 0.0               # 二级回撤阈值；0=不启用
     dd_level2_pause_days: int = 10       # 二级回撤触发后，暂停开新仓的交易日数
     dd_level2_clear_position: bool = True  # 二级熔断触发时是否清仓（False=只停新开仓）
+    dd_level2_action: str = "clear"      # 二级熔断动作：clear=清仓 / halve=每次触发减半一次 / pause=只停新开
     dd_level2_force_recover_scale: float = 0.3  # 续停上限用尽后强制恢复时的敞口系数
     dd_level2_max_pauses: int = 3        # 续停次数上限（0=不限制）；防止净值口径异常时永久锁死
     # 账户级硬止损：回撤达阈值后清仓并停止新开仓；0=不启用
@@ -690,6 +691,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         "dd_level2",
         "dd_level2_pause_days",
         "dd_level2_clear_position",
+        "dd_level2_action",
         "dd_level2_force_recover_scale",
         "dd_level2_max_pauses",
         "dd_hard_stop",
@@ -1070,6 +1072,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         self.pause_until: datetime | None = None        # 二级熔断暂停开仓截止时间
         self._dd2_wait_recovery: bool = False           # 暂停结束后，回撤明显回落前不再重复熔断
         self._dd2_pause_count: int = 0                   # 二级熔断续停次数（用于上限兜底）
+        self._dd2_halve_targets: Dict[str, int] = {}     # halve 模式：本次熔断各标的减半后的目标股数（绝对值）
         self._hard_stopped: bool = False                 # 账户级硬止损已触发：清仓并停止新开仓
         self._hard_stop_until: datetime | None = None    # 冷却截止时间；None 表示永久停手
         self._hard_stop_armed: bool = True                # 是否允许再次触发（回撤收窄后重新武装）
@@ -2984,6 +2987,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
             "pause_until": self.pause_until.isoformat() if self.pause_until else None,
             "dd2_wait_recovery": bool(getattr(self, "_dd2_wait_recovery", False)),
             "dd2_pause_count": int(getattr(self, "_dd2_pause_count", 0) or 0),
+            "dd2_halve_targets": dict(getattr(self, "_dd2_halve_targets", {}) or {}),
             "hard_stopped": bool(getattr(self, "_hard_stopped", False)),
             "hard_stop_until": (
                 getattr(self, "_hard_stop_until", None).isoformat()
@@ -3265,6 +3269,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     self.pause_until = None
             self._dd2_wait_recovery = bool(runtime.get("dd2_wait_recovery", False))
             self._dd2_pause_count = int(runtime.get("dd2_pause_count", 0) or 0)
+            self._dd2_halve_targets = {
+                str(k): int(v) for k, v in (runtime.get("dd2_halve_targets") or {}).items()
+            }
             # 硬止损状态必须持久化：重启后不得自动恢复交易
             self._hard_stopped = bool(runtime.get("hard_stopped", False))
             self._hard_stop_armed = bool(runtime.get("hard_stop_armed", True))
@@ -5050,6 +5057,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         交易成本不在此扣除（占权益比例极小，不影响回撤阈值判定）。
         """
         self._force_clear: bool = False
+        self._force_halve: bool = False
         # 1) 权益递推（回测 / 账户数据未到达时使用）
         for vt_symbol, bar in bars.items():
             prev: float | None = self.prev_prices.get(vt_symbol)
@@ -5151,6 +5159,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
                     self.pause_until = _advance_trading_days(
                         bar.datetime, int(self.dd_level2_pause_days)
                     )
+                    self._dd2_halve_targets = {}
                     self.write_log(
                         f"触发二级回撤熔断：当前回撤 {self.current_drawdown:.2%}，"
                         f"暂停开新仓至 {self.pause_until}"
@@ -5158,7 +5167,11 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 if self.pause_until is not None:
                     self._push_scale(scales, scale_names, "dd_level2", 0.0)
                     if getattr(self, "dd_level2_clear_position", True):
-                        self._force_clear = True
+                        action = str(getattr(self, "dd_level2_action", "clear") or "clear").lower()
+                        if action == "halve":
+                            self._force_halve = True
+                        elif action != "pause":
+                            self._force_clear = True
             elif self._dd2_wait_recovery and self.current_drawdown <= self.dd_level2 * 0.8:
                 self._dd2_wait_recovery = False
                 self._dd2_force_recover = False
@@ -6362,6 +6375,20 @@ class TurtleUsHkStrategy(StrategyTemplate):
                 # 实际不会平掉任何真实持仓。
                 target = 0
                 veto = "dd_level2"
+            elif getattr(self, "_force_halve", False):
+                # 二级熔断减半：每次熔断只减一次。首次见到该持仓时记下减半目标，
+                # 之后按目标执行（未成交下一根重试），不会每根 bar 再减一半；
+                # 熔断期间同时禁止加仓。
+                if pos:
+                    halves = self.__dict__.setdefault("_dd2_halve_targets", {})
+                    if vt_symbol not in halves:
+                        halves[vt_symbol] = int(abs(pos) / 2 / lot_size) * lot_size
+                    keep = min(abs(pos), int(halves[vt_symbol]))
+                    target = keep if pos > 0 else -keep
+                    veto = "dd_level2_halve" if keep != abs(pos) else "dd_level2"
+                else:
+                    target = 0
+                    veto = "dd_level2"
             elif is_open and target != 0:
                 # P1-6 风险预算恒定：持仓数越少，单只预算越大
                 # （后续仍受单标权重上限与总敞口上限约束，不会无限放大）
