@@ -401,6 +401,14 @@ class TurtleUsHkStrategy(StrategyTemplate):
     # P0-1 组合总敞口与单标权重
     max_gross_exposure: float = 0.0      # 总敞口上限 = Σ|持仓市值| / capital；0=不启用
     max_symbol_weight: float = 0.0       # 单标市值上限 = |单标的市值| / capital；0=不启用
+    # 并轨优化阶段 1（默认全部关闭）
+    max_portfolio_risk_pct: float = 0.0  # 组合风险预算：Σ|持仓|×(价格−止损)/净值 上限；0=不启用
+    max_group_weight: float = 0.0        # 相关组上限：同组持仓价值合计/净值；0=不启用
+    symbol_groups: dict = {}             # vt_symbol -> 组名（相关组/行业）
+    dd_scale_step_pct: float = 0.0       # 连续回撤缩仓：每回撤该比例缩一档；0=不启用
+    dd_scale_step_drop: float = 0.10     # 每档缩减的新开仓系数
+    dd_scale_min: float = 0.30           # 连续缩仓的系数下限
+    dd_window_days: int = 0              # 缩仓用的回撤基准：近 N 个交易日的高点；0=全历史峰值
     # P0-2 两级回撤熔断
     dd_level1: float = 0.0               # 一级回撤阈值（相对权益峰值，0.20=20%）；0=不启用
     dd_level1_scale: float = 0.5         # 一级回撤触发后，新开仓缩放系数
@@ -686,6 +694,13 @@ class TurtleUsHkStrategy(StrategyTemplate):
         # 组合层风控（P0-1 / P0-2 / P1-1）
         "max_gross_exposure",
         "max_symbol_weight",
+        "max_portfolio_risk_pct",
+        "max_group_weight",
+        "symbol_groups",
+        "dd_scale_step_pct",
+        "dd_scale_step_drop",
+        "dd_scale_min",
+        "dd_window_days",
         "dd_level1",
         "dd_level1_scale",
         "dd_level2",
@@ -1073,6 +1088,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
         self._dd2_wait_recovery: bool = False           # 暂停结束后，回撤明显回落前不再重复熔断
         self._dd2_pause_count: int = 0                   # 二级熔断续停次数（用于上限兜底）
         self._dd2_halve_targets: Dict[str, int] = {}     # halve 模式：本次熔断各标的减半后的目标股数（绝对值）
+        self._dd_daily_peaks: List[list] = []            # 连续缩仓：[[交易日, 当日最高净值], ...]
         self._hard_stopped: bool = False                 # 账户级硬止损已触发：清仓并停止新开仓
         self._hard_stop_until: datetime | None = None    # 冷却截止时间；None 表示永久停手
         self._hard_stop_armed: bool = True                # 是否允许再次触发（回撤收窄后重新武装）
@@ -2988,6 +3004,7 @@ class TurtleUsHkStrategy(StrategyTemplate):
             "dd2_wait_recovery": bool(getattr(self, "_dd2_wait_recovery", False)),
             "dd2_pause_count": int(getattr(self, "_dd2_pause_count", 0) or 0),
             "dd2_halve_targets": dict(getattr(self, "_dd2_halve_targets", {}) or {}),
+            "dd_daily_peaks": list(getattr(self, "_dd_daily_peaks", []) or [])[-400:],
             "hard_stopped": bool(getattr(self, "_hard_stopped", False)),
             "hard_stop_until": (
                 getattr(self, "_hard_stop_until", None).isoformat()
@@ -3272,6 +3289,9 @@ class TurtleUsHkStrategy(StrategyTemplate):
             self._dd2_halve_targets = {
                 str(k): int(v) for k, v in (runtime.get("dd2_halve_targets") or {}).items()
             }
+            self._dd_daily_peaks = [
+                [str(d), float(v)] for d, v in (runtime.get("dd_daily_peaks") or [])
+            ]
             # 硬止损状态必须持久化：重启后不得自动恢复交易
             self._hard_stopped = bool(runtime.get("hard_stopped", False))
             self._hard_stop_armed = bool(runtime.get("hard_stop_armed", True))
@@ -5150,6 +5170,12 @@ class TurtleUsHkStrategy(StrategyTemplate):
         if self.dd_level1 > 0 and self.current_drawdown >= self.dd_level1:
             self._push_scale(scales, scale_names, "dd_level1", self.dd_level1_scale)
 
+        # 连续回撤缩仓：每回撤 step 缩一档，替代悬崖式台阶；基准可用滚动高点
+        if float(getattr(self, "dd_scale_step_pct", 0.0) or 0.0) > 0:
+            self._push_scale(
+                scales, scale_names, "dd_continuous", self._continuous_dd_scale(bar)
+            )
+
         if self.dd_level2 > 0 and self.dd_level2 >= self.dd_level1:
             if self.current_drawdown >= self.dd_level2:
                 if self.pause_until is None and not self._dd2_wait_recovery:
@@ -5994,6 +6020,154 @@ class TurtleUsHkStrategy(StrategyTemplate):
         )
         return capped
 
+    def _rolling_peak_equity(self, bar: BarData) -> float:
+        """维护每日最高净值并返回近 dd_window_days 个交易日的高点。"""
+        day: str = bar.datetime.date().isoformat()
+        peaks: List[list] = self.__dict__.setdefault("_dd_daily_peaks", [])
+        equity: float = float(self.equity)
+        if peaks and peaks[-1][0] == day:
+            peaks[-1][1] = max(float(peaks[-1][1]), equity)
+        else:
+            peaks.append([day, equity])
+            del peaks[:-400]
+        window: int = int(getattr(self, "dd_window_days", 0) or 0)
+        recent = peaks[-window:] if window > 0 else peaks
+        return max(float(v) for _d, v in recent)
+
+    def _continuous_dd_scale(self, bar: BarData) -> float:
+        """连续缩仓系数 = clamp(1 − floor(回撤/步长)×每档缩减, 下限, 1)。
+
+        回撤基准：dd_window_days>0 用滚动高点，否则用全历史峰值（与报告口径一致）。
+        只影响新开仓/加仓，不动已有持仓。
+        """
+        step: float = float(getattr(self, "dd_scale_step_pct", 0.0) or 0.0)
+        if step <= 0:
+            return 1.0
+        rolling_peak: float = self._rolling_peak_equity(bar)
+        if int(getattr(self, "dd_window_days", 0) or 0) > 0 and rolling_peak > 0:
+            drawdown: float = max(0.0, 1.0 - float(self.equity) / rolling_peak)
+        else:
+            drawdown = float(self.current_drawdown)
+        steps: int = int(drawdown / step + 1e-9)
+        drop: float = float(getattr(self, "dd_scale_step_drop", 0.10) or 0.0)
+        floor: float = float(getattr(self, "dd_scale_min", 0.30) or 0.0)
+        return max(floor, min(1.0, 1.0 - steps * drop))
+
+    def _position_value(self, vt_symbol: str, pos: int, price: float, live: bool) -> float:
+        """持仓价值：与总敞口门禁同口径（启用成本口径时取成本与市值的较大者）。"""
+        market_value: float = abs(pos) * price
+        if not self.use_cost_exposure:
+            return market_value
+        cost: float = abs(float(self.cost_basis.get(vt_symbol, 0.0)))
+        if live:
+            broker_cost: float = self._broker_avg_cost(vt_symbol)
+            if broker_cost > 0:
+                cost = broker_cost * abs(pos)
+        return max(cost, market_value)
+
+    @staticmethod
+    def _trim_plan(p: dict, allowed_value: float, unit_value: float) -> bool:
+        """按剩余额度把计划削到整手；返回是否被削减。"""
+        need: float = abs(p["diff"]) * unit_value
+        if need <= allowed_value:
+            return False
+        lot: int = int(p.get("lot", 1) or 1)
+        shares: int = int(max(0.0, allowed_value) / unit_value / lot) * lot if unit_value > 0 else 0
+        p["diff"] = shares if p["diff"] > 0 else -shares
+        return True
+
+    def _cap_new_open_by_group(self, plans: List[dict], bars: Dict[str, BarData]) -> None:
+        """相关组上限：同组持仓价值合计不超过 净值 × max_group_weight（只削新增敞口）。
+
+        港股科技股同涨同跌，10 只股票实际只相当于 1.5~1.9 个独立仓位；
+        按组限额防止同一相关组同时满仓。未分组的标的不受此约束。
+        """
+        limit: float = float(getattr(self, "max_group_weight", 0.0) or 0.0)
+        groups: dict = dict(getattr(self, "symbol_groups", {}) or {})
+        if limit <= 0 or not groups:
+            return
+        risk_equity: float = self._risk_equity()
+        if risk_equity <= 0:
+            return
+        live: bool = bool(getattr(self, "live_mode", False))
+        positions: Dict[str, int] = self._authoritative_positions() if live else {}
+        used: Dict[str, float] = {}
+        for vt_symbol in self.vt_symbols:
+            group = groups.get(vt_symbol)
+            if not group:
+                continue
+            pos: int = int(positions.get(vt_symbol, self.get_pos(vt_symbol)))
+            price: float = self._price_for_symbol(vt_symbol, bars)
+            if pos and price > 0:
+                used[group] = used.get(group, 0.0) + self._position_value(vt_symbol, pos, price, live)
+        for intent in self.order_ledger.values():
+            if intent.get("status") in _TERMINAL_INTENT_STATUSES:
+                continue
+            group = groups.get(intent.get("vt_symbol", ""))
+            remaining: float = float(intent.get("remaining", 0))
+            price = self._price_for_symbol(intent.get("vt_symbol", ""), bars) if group else 0.0
+            if group and remaining > 0 and price > 0:
+                used[group] = used.get(group, 0.0) + remaining * price
+
+        for p in sorted(plans, key=lambda x: x.get("rank", 0.0), reverse=True):
+            group = groups.get(p["vt_symbol"])
+            if not group or not p["is_open"] or not p["diff"]:
+                continue
+            budget: float = risk_equity * limit - used.get(group, 0.0)
+            trimmed: bool = self._trim_plan(p, budget, float(p["price"]))
+            used[group] = used.get(group, 0.0) + abs(p["diff"]) * float(p["price"])
+            if trimmed:
+                p["veto"] = f"group:{group}"
+                if not p["diff"] and p.get("desired"):
+                    self._record_plan_blocked(p, f"group:{group}")
+
+    def _stop_risk_per_share(self, vt_symbol: str, price: float, has_pos: bool) -> float:
+        """单股风险 = |价格 − 当前有效止损|；新开仓止损未知时用 2N 估算。"""
+        signal = getattr(self, "signals", {}).get(vt_symbol)
+        machine = getattr(signal, "machine", None)
+        n: float = float(getattr(machine, "n", 0.0) or 0.0)
+        if has_pos and machine is not None and hasattr(machine, "current_stop"):
+            stop: float = float(machine.current_stop() or 0.0)
+            if stop > 0 and abs(price - stop) > 0:
+                return abs(price - stop)
+        return 2.0 * n if n > 0 else 0.0
+
+    def _cap_new_open_by_risk(self, plans: List[dict], bars: Dict[str, BarData]) -> None:
+        """组合风险预算：全部止损同时触发的亏损 ≤ 净值 × max_portfolio_risk_pct（只削新增敞口）。
+
+        直接约束「最坏情况会亏多少」，而不是持仓市值；与 45% 硬止损同源但提前生效。
+        """
+        limit: float = float(getattr(self, "max_portfolio_risk_pct", 0.0) or 0.0)
+        if limit <= 0:
+            return
+        risk_equity: float = self._risk_equity()
+        if risk_equity <= 0:
+            return
+        live: bool = bool(getattr(self, "live_mode", False))
+        positions: Dict[str, int] = self._authoritative_positions() if live else {}
+        used: float = 0.0
+        for vt_symbol in self.vt_symbols:
+            pos: int = int(positions.get(vt_symbol, self.get_pos(vt_symbol)))
+            price: float = self._price_for_symbol(vt_symbol, bars)
+            if pos and price > 0:
+                used += abs(pos) * self._stop_risk_per_share(vt_symbol, price, True)
+        budget: float = risk_equity * limit - used
+
+        for p in sorted(plans, key=lambda x: x.get("rank", 0.0), reverse=True):
+            if not p["is_open"] or not p["diff"]:
+                continue
+            per_share: float = self._stop_risk_per_share(
+                p["vt_symbol"], float(p["price"]), bool(p.get("pos"))
+            )
+            if per_share <= 0:
+                continue
+            trimmed: bool = self._trim_plan(p, budget, per_share)
+            budget -= abs(p["diff"]) * per_share
+            if trimmed:
+                p["veto"] = "portfolio_risk"
+                if not p["diff"] and p.get("desired"):
+                    self._record_plan_blocked(p, "portfolio_risk")
+
     def _cap_new_open_by_exposure(self, plans: List[dict], bars: Dict[str, BarData]) -> None:
         """按账户总敞口约束新增敞口（P0-1）。
 
@@ -6641,6 +6815,8 @@ class TurtleUsHkStrategy(StrategyTemplate):
         # 之后的 exposure/cash/guards 只改变下单量，不改变指标是否达标。
         self._record_qualified_signals(plans, bars)
         self._cap_new_open_by_exposure(plans, bars)
+        self._cap_new_open_by_group(plans, bars)
+        self._cap_new_open_by_risk(plans, bars)
         # 数据陈旧时只允许平仓/减仓：历史日线缺口会让 ENTRYUP 过期，
         # 价格越过旧通道会被误判为突破（2026-11-20 小米假突破即此原因）。
         self._block_new_open_if_data_stale(plans)
